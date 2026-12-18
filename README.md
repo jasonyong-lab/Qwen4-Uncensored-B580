@@ -5,11 +5,21 @@ v0.1.0 Experimental ｜ 个人部署记录与源码，非官方项目
 
 [English](README.en.md)
 
+![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white) ![Intel Arc B580](https://img.shields.io/badge/Intel%20Arc-B580%2012GB-0071C5?logo=intel&logoColor=white) ![Speed](https://img.shields.io/badge/decode-~100%20tok%2Fs-brightgreen) ![Context](https://img.shields.io/badge/context-307K-blue) ![License](https://img.shields.io/badge/license-MIT-lightgrey)
+
+
 在 Intel Arc B580 12GB 上本地运行未审查版 Qwen4-35B-A3B（Heretic v3 · UD-IQ4_XS），解码速度约 100 tok/s。包含 Windows SYCL 适配、Rust 控制台与部署指南。
 
 这份项目分享我在 Intel Arc B580 上使用 Qwen4-35B-A3B 的方法。包含本地服务启动脚本、模型转换工具、SYCL 引擎改动和 Rust 桌面控制台。需要配合上游工程自行编译。**源码包不含模型、派生数据或预编译程序。**
 
 [安装与构建](INSTALL.md) · [源码来源](NOTICES.md) · [官方基座](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+## 亮点
+
+- **12GB 显存跑 35B**：未审查版 Qwen4-35B-A3B（Heretic v3 · UD-IQ4_XS）在 B580 上本地运行
+- **约 100 tok/s**：49 轮实测解码中位数 96.55 tok/s，307K 上下文
+- **原生 Rust 控制台**：聊天、服务管理、资源监控，闲置 300 秒自动卸载
+- **中英双语文档**：部署、下载、限制、致谢都写清楚，照着就能装
 
 ## 实测记录
 

@@ -5,11 +5,21 @@ v0.1.0 Experimental | Personal deployment notes and source code, not an official
 
 [中文](README.md)
 
+![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white) ![Intel Arc B580](https://img.shields.io/badge/Intel%20Arc-B580%2012GB-0071C5?logo=intel&logoColor=white) ![Speed](https://img.shields.io/badge/decode-~100%20tok%2Fs-brightgreen) ![Context](https://img.shields.io/badge/context-307K-blue) ![License](https://img.shields.io/badge/license-MIT-lightgrey)
+
+
 Run the uncensored Qwen4-35B-A3B (Heretic v3 · UD-IQ4_XS) locally on an Intel Arc B580 12GB, at roughly 100 tok/s decode speed. Includes Windows SYCL adaptations, a Rust console, and a deployment guide.
 
 This project shares how I run Qwen4-35B-A3B on an Intel Arc B580. It includes local server launch scripts, model conversion tools, SYCL engine changes, and a Rust desktop console. You need to build it together with the upstream projects. **This source package contains no model weights, derived data, or prebuilt binaries.**
 
 [Install & build](INSTALL.md) · [Source origins](NOTICES.md) · [Official base model](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+## Highlights
+
+- **35B on 12GB VRAM**: uncensored Qwen4-35B-A3B (Heretic v3 · UD-IQ4_XS) running locally on a B580
+- **~100 tok/s**: 96.55 tok/s median decode over 49 measured rounds, 307K context
+- **Native Rust console**: chat, service management, resource monitoring, 300-second idle unload
+- **Bilingual docs**: deployment, downloads, limitations, and credits, ready to follow
 
 ## Measured results
 
