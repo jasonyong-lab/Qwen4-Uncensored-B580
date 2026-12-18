@@ -63,6 +63,39 @@ Invoke-RestMethod http://127.0.0.1:18080/health
 
 健康检查只说明服务在线。运行 `./qwen4ctl.exe` 打开原生控制台，发送一条短消息验证模型加载和正文。用 `./qwen4ctl.exe stop` 停止由该控制台启动的实例。若 PID 或启动器不匹配，应人工核实实例，勿按进程名批量终止。
 
+## 6. 使用 Rust 控制台 qwen4ctl
+
+预编译的 `qwen4ctl.exe` 将在两天内通过 GitHub Release 发布，不想自己编译的可以等 Release 版。`qwen4ctl.exe` 是原生 Rust 应用，两种用法：双击打开桌面窗口，或在 PowerShell 里用命令行。配置文件是 exe 同目录的 `qwen4ctl.conf`（setup.ps1 生成，含本地密钥，不要外发）。
+
+### 桌面窗口（推荐）
+
+直接运行 `./qwen4ctl.exe` 打开控制台：
+
+- **服务管理**：启动/停止/重启本地服务，看模型加载状态；服务就绪后才能聊天
+- **聊天**：新对话、会话列表（置顶、归档、重命名、导出 Markdown）、停止生成、查看思考内容
+- **联网搜索**：对话里可开关联网搜索
+- **资源监控**：显存、内存占用实时显示
+- **设置**：上下文档位、路由模式、空闲卸载秒数、开机自启等，改完保存到 qwen4ctl.conf
+
+第一次用：先点启动，等状态变“服务就绪”，发一条短消息验证模型加载和正文回复。闲置 300 秒模型会自动卸载省显存，下次发消息自动重新加载。
+
+### 命令行
+
+| 命令 | 作用 |
+|---|---|
+| `./qwen4ctl.exe` | 打开桌面控制台窗口 |
+| `./qwen4ctl.exe start` | 启动服务（可加 `--context 256k`、`--mode exact`、`--silent`） |
+| `./qwen4ctl.exe stop` | 停止服务 |
+| `./qwen4ctl.exe restart` | 重启服务 |
+| `./qwen4ctl.exe status` | 查看运行状态、模型加载、内存、自启 |
+| `./qwen4ctl.exe logs` | 看日志（默认最后 40 行，`--lines N`、`--follow` 实时跟踪） |
+| `./qwen4ctl.exe config` | 查看当前配置 |
+| `./qwen4ctl.exe autostart install` | 开机自启（`remove` 取消，`status` 查看，无需管理员） |
+| `./qwen4ctl.exe shortcut` | 在桌面创建「Qwen4 控制台」快捷方式 |
+| `./qwen4ctl.exe help` | 全部命令说明 |
+
+服务默认地址 `http://127.0.0.1:18080/v1`，OpenAI 兼容接口，密钥在 qwen4ctl.conf 里，第三方客户端填这个地址和密钥即可接入。
+
 ## 验证范围
 
 已在本机用离线依赖构建 Rust release，47 项测试通过。另在中文和空格路径测试了配置初始化、密钥保留、命令行读取及缺模型保护。Python 入口在本机已有上游模块配合下通过 --help。未在新下载的上游版本完成全量编译、模型转换、GPU 推理和 GUI 交互验证。
