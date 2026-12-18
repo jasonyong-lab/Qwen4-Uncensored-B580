@@ -21,3 +21,4 @@
 /strata-packs/
 /conversation-spill/
 /logs/
+!/docs/*.png
