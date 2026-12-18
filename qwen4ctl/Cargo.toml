@@ -1,0 +1,17 @@
+[package]
+name = "qwen4ctl"
+version = "0.2.0"
+edition = "2021"
+description = "Qwen4 local LLM service manager (native Rust GUI + CLI) for Windows"
+
+[dependencies]
+# 纯 Rust 原生 GUI（OpenGL 渲染，无 WebView / 浏览器依赖）
+eframe = { version = "0.29.1", default-features = false, features = ["glow", "default_fonts"] }
+# 截图：PNG 读写（仅 png 特性，不引入 jpeg/webp 等编码器）
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
