@@ -52,7 +52,7 @@ v0.1.0 Experimental ｜ 个人部署记录与源码，非官方项目
 
 - 有过思考结束后正文为空、代码题答案错误和联网搜索无结果的情况。服务将 off / none 映射为低思考档。
 - 自动显存估计无法保证多 GPU 下的准确性。不要同时启动两套引擎，显存不足时勿强行跳过预算检查。
-- 默认地址为 `http://127.0.0.1:18080/v1`，按需加载，空闲 300 秒卸载。OpenCode、Codex 的完整客户端流程尚未验收。
+- 默认地址为 `http://127.0.0.1:18080/v1`，按需加载，空闲 300 秒卸载。第三方客户端的完整流程尚未验收。
 - 控制台支持可选联网搜索和外部 OCR。私密任务请关闭联网，不配置外部 OCR。接入面板可显示和复制密钥，分享截图前请遮挡。
 - 只分享初始源码包，勿压缩已使用的目录。配置、日志、聊天、磁盘缓存和模型应留在本机。
 
@@ -62,4 +62,4 @@ v0.1.0 Experimental ｜ 个人部署记录与源码，非官方项目
 
 感谢 [Niko1221 / Strata](https://github.com/Niko1221/Strata) 的引擎与服务框架、[NeneNyann 的 Windows Intel SYCL 分支](https://github.com/NeneNyann/Strata-intel-sycl-windows)，以及 [llama.cpp 和 ggml](https://github.com/ggml-org/llama.cpp) 的计算内核工作。模型来自 [Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B)，本文使用 [OS-Software 的 Heretic v3 GGUF](https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF)。
 
-本项目分享 B580 的本地部署、推理参数、源码适配和 Rust 控制台。具体上游贡献、历史参考及许可见 [NOTICES.md](NOTICES.md)。
+本项目分享 B580 的本地部署、推理参数、源码适配和 Rust 控制台。开发过程中使用了 GPT-6.3 Astra 辅助。具体上游贡献、历史参考及许可见 [NOTICES.md](NOTICES.md)。
