@@ -1,4 +1,4 @@
-# Qwen4 Uncensored on Intel Arc B580
+# Qwen4 Uncensored on Intel Arc B580｜B580 12GB 跑未审查 Qwen4，约 100 tok/s
 
 **Windows · 12 GB 显存 · Strata SYCL · 原生 Rust 控制台**  
 v0.1.0 Experimental ｜ 个人部署记录与源码，非官方项目
