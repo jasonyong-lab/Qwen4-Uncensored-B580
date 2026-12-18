@@ -52,7 +52,7 @@ Open PowerShell 7 in the extracted directory and run `pwsh -NoProfile -File ./ch
 
 - There have been cases of empty body text after thinking, wrong answers on code questions, and empty web-search results. The service maps off / none to a low-thinking tier.
 - Automatic VRAM estimation is not guaranteed accurate on multi-GPU setups. Do not start two engine instances at once, and do not force-skip the budget check when VRAM is insufficient.
-- Default address is `http://127.0.0.1:18080/v1`, loaded on demand, unloaded after 300 seconds idle. Full OpenCode / Codex client flows have not been acceptance-tested yet.
+- Default address is `http://127.0.0.1:18080/v1`, loaded on demand, unloaded after 300 seconds idle. Full third-party client flows have not been acceptance-tested yet.
 - The console supports optional web search and external OCR. For private tasks, turn web search off and do not configure external OCR. The access panel can display and copy keys — mask them before sharing screenshots.
 - Share only the initial source package; do not zip up a used directory. Configuration, logs, chats, disk cache, and models should stay on your own machine.
 
@@ -62,4 +62,4 @@ Original parts are under [MIT](LICENSE); upstream projects and dependencies are 
 
 Thanks to [Niko1221 / Strata](https://github.com/Niko1221/Strata) for the engine and serving framework, [NeneNyann's Windows Intel SYCL branch](https://github.com/NeneNyann/Strata-intel-sycl-windows), and [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) for the compute kernels. The model comes from [Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B); this project uses [OS-Software's Heretic v3 GGUF](https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF).
 
-This project shares the B580 local deployment, inference parameters, source adaptations, and the Rust console. See [NOTICES.md](NOTICES.md) for upstream contributions, historical references, and licenses.
+This project shares the B580 local deployment, inference parameters, source adaptations, and the Rust console. GPT-6.3 Astra was used as a development aid. See [NOTICES.md](NOTICES.md) for upstream contributions, historical references, and licenses.
