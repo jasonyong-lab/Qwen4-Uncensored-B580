@@ -7659,7 +7659,7 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, act: &mut MsgAction) {
     ui.add_space(6.0);
 }
 
-/// 圆形发送按钮（Codex 风格向上箭头）
+/// 圆形发送按钮（向上箭头）
 fn send_button(ui: &mut egui::Ui, enabled: bool, busy: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
