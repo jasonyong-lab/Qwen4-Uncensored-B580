@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen4 · 本地模型服务管理</title>
+<style>
+:root{
+  --paper:#F7F7F8; --card:#FFFFFF; --ink:#111111; --muted:#6E6E73;
+  --hair:#D8D8DC; --red:#E4002B;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);color:var(--ink);
+  font-family:"Helvetica Neue",Helvetica,Arial,"Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+.frame{max-width:1280px;margin:0 auto;padding:26px 28px 30px}
+
+/* masthead */
+.masthead{display:flex;justify-content:space-between;align-items:flex-end;
+  border-bottom:2px solid var(--ink);padding-bottom:14px}
+.brand{display:flex;gap:14px;align-items:center}
+.brand-mark{width:46px;height:46px;background:var(--red);color:#fff;font-weight:700;
+  font-size:19px;display:flex;align-items:center;justify-content:center;letter-spacing:-.02em}
+h1{font-size:20px;margin:0;font-weight:700;letter-spacing:-.01em}
+.brand p{margin:3px 0 0;font-size:12px;color:var(--muted);letter-spacing:.02em}
+.head-meta{display:flex;gap:18px;align-items:baseline;font-size:12px;color:var(--muted)}
+.head-meta .num{font-size:20px;color:var(--ink);font-weight:700;letter-spacing:.02em;
+  font-variant-numeric:tabular-nums}
+.tag{border:1px solid var(--ink);padding:2px 7px;font-size:11px;color:var(--ink);letter-spacing:.04em}
+
+/* status plate */
+.plate{display:grid;grid-template-columns:110px 1.05fr 1.4fr;
+  border-bottom:1px solid var(--ink);padding:22px 0 24px}
+.plate-index{font-size:74px;font-weight:700;line-height:.8;color:var(--red);
+  letter-spacing:-.04em;font-family:"Arial Narrow","Helvetica Neue",Helvetica,Arial,sans-serif}
+.plate-status{border-left:1px solid var(--hair);padding-left:24px;min-width:0}
+.label{font-size:11px;letter-spacing:.14em;color:var(--muted);font-weight:700}
+.big-line{display:flex;align-items:center;gap:16px;margin:6px 0 8px}
+.sq{width:16px;height:16px;background:var(--red);flex:none;margin-top:12px}
+.big-word{font-size:92px;font-weight:700;line-height:.95;letter-spacing:-.035em}
+.stopped .big-word{color:var(--red)}
+.stopped .sq{background:var(--ink)}
+.sub{font-size:13px;color:var(--muted);letter-spacing:.01em;min-height:19px}
+.plate-metrics{display:grid;grid-template-columns:1fr 1fr;border-left:1px solid var(--ink);margin-left:6px}
+.metric{padding:6px 0 12px 22px;border-bottom:1px solid var(--hair);min-width:0}
+.metric:nth-child(odd){border-right:1px solid var(--hair)}
+.metric:nth-last-child(-n+2){border-bottom:none}
+.big-num{font-size:46px;font-weight:700;letter-spacing:-.03em;line-height:1.05;
+  font-variant-numeric:tabular-nums;margin-top:4px}
+.metric-val{font-size:24px;font-weight:700;margin-top:8px;letter-spacing:-.01em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric-val.num{font-variant-numeric:tabular-nums;font-size:20px}
+
+/* actions */
+.actions{display:flex;justify-content:space-between;align-items:center;gap:12px;
+  padding:18px 0;border-bottom:1px solid var(--ink);flex-wrap:wrap}
+.actions-left,.actions-right{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.btn{appearance:none;border:1px solid var(--ink);background:transparent;color:var(--ink);
+  font:inherit;font-size:14px;font-weight:700;padding:0 20px;height:44px;cursor:pointer;
+  letter-spacing:.02em;transition:background .15s,color .15s,border-color .15s}
+.btn:hover{background:var(--ink);color:#fff}
+.btn.primary{background:var(--red);border-color:var(--red);color:#fff}
+.btn.primary:hover{background:#c00024;border-color:#c00024}
+.btn.dark{background:var(--ink);color:#fff}
+.btn.dark:hover{background:#000}
+.btn.text{border-color:transparent;font-weight:400;color:var(--muted);padding:0 12px;height:36px}
+.btn.text:hover{color:var(--ink);background:transparent;text-decoration:underline}
+.btn:disabled{opacity:.35;cursor:default;pointer-events:none}
+.toast{min-height:20px;font-size:13px;padding:10px 0 0;color:var(--muted);transition:color .2s}
+.toast.ok{color:var(--ink)}
+.toast.err{color:var(--red)}
+
+/* panels */
+.grid{display:grid;grid-template-columns:1fr 1.55fr;border-bottom:1px solid var(--ink)}
+.panel{padding:20px 0 22px}
+.config-panel{padding-right:26px;border-right:1px solid var(--ink)}
+.logs-panel{padding-left:26px}
+.panel-head{display:flex;align-items:baseline;gap:12px;margin-bottom:14px}
+.panel-no{font-size:13px;font-weight:700;color:var(--red);letter-spacing:.08em}
+h2{font-size:15px;margin:0;font-weight:700;letter-spacing:.01em}
+.switch{margin-left:auto;font-size:12px;color:var(--muted);display:flex;gap:6px;
+  align-items:center;cursor:pointer;user-select:none}
+.switch input{accent-color:var(--red)}
+.kv{margin:0}
+.kv > div{display:flex;justify-content:space-between;gap:16px;padding:9px 0;
+  border-top:1px solid var(--hair);font-size:13px}
+.kv > div:last-child{border-bottom:1px solid var(--hair)}
+.kv dt{color:var(--muted);white-space:nowrap}
+.kv dd{margin:0;text-align:right;font-weight:700;word-break:break-all}
+.kv dd.path{font-weight:400;font-size:12px;line-height:1.45}
+.logs{background:var(--card);border:1px solid var(--ink);margin:0;padding:14px 16px;
+  height:336px;overflow:auto;font-family:"Helvetica Neue",Helvetica,Arial,"Microsoft YaHei",sans-serif;
+  font-size:12px;line-height:1.65;white-space:pre-wrap;word-break:break-word;
+  color:#1c1c1e;font-variant-numeric:tabular-nums}
+.logs:empty::before{content:"暂无日志";color:var(--muted)}
+.foot{padding-top:14px;font-size:11px;color:var(--muted);letter-spacing:.03em}
+
+@media (max-width: 920px){
+  .frame{padding:18px 16px 24px}
+  .plate{grid-template-columns:1fr}
+  .plate-index{display:none}
+  .plate-status{border-left:none;padding-left:0}
+  .plate-metrics{border-left:none;margin-left:0;border-top:1px solid var(--ink);margin-top:16px}
+  .big-word{font-size:62px}
+  .big-num{font-size:36px}
+  .grid{grid-template-columns:1fr}
+  .config-panel{border-right:none;padding-right:0;border-bottom:1px solid var(--ink)}
+  .logs-panel{padding-left:0}
+}
+</style>
+</head>
+<body>
+<div class="frame">
+
+  <header class="masthead">
+    <div class="brand">
+      <div class="brand-mark">Q4</div>
+      <div>
+        <h1>Qwen4 本地模型服务</h1>
+        <p>Qwen4-35B-A3B · UD-IQ4_XS · Strata SYCL · Intel Arc B580</p>
+      </div>
+    </div>
+    <div class="head-meta">
+      <span class="num" id="clock">--:--:--</span>
+      <span class="tag">本机 127.0.0.1</span>
+    </div>
+  </header>
+
+  <section class="plate" id="plate">
+    <div class="plate-index">01</div>
+    <div class="plate-status">
+      <div class="label">服务状态</div>
+      <div class="big-line"><span class="sq" id="liveSq"></span><span class="big-word" id="bigStatus">—</span></div>
+      <div class="sub" id="statusSub">正在读取服务状态…</div>
+    </div>
+    <div class="plate-metrics">
+      <div class="metric">
+        <div class="label">上下文 / tokens</div>
+        <div class="big-num" id="ctxNum">—</div>
+      </div>
+      <div class="metric">
+        <div class="label">模型</div>
+        <div class="metric-val" id="modelState">—</div>
+      </div>
+      <div class="metric">
+        <div class="label">监听 PID</div>
+        <div class="metric-val num" id="pidVal">—</div>
+      </div>
+      <div class="metric">
+        <div class="label">引擎内存</div>
+        <div class="metric-val num" id="memVal">—</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="actions">
+    <div class="actions-left">
+      <button class="btn primary" id="btnStart">启动服务</button>
+      <button class="btn" id="btnRestart">重启服务</button>
+      <button class="btn dark" id="btnStop">停止服务</button>
+    </div>
+    <div class="actions-right">
+      <button class="btn text" id="btnAuto">开机自启：—</button>
+      <button class="btn text" id="btnRefresh">刷新状态</button>
+    </div>
+  </section>
+  <div class="toast" id="toast"></div>
+
+  <main class="grid">
+    <section class="panel config-panel">
+      <div class="panel-head"><span class="panel-no">02</span><h2>运行配置</h2></div>
+      <dl class="kv">
+        <div><dt>上下文档位</dt><dd id="cfgCtx">—</dd></div>
+        <div><dt>路由模式</dt><dd id="cfgMode">—</dd></div>
+        <div><dt>服务端口</dt><dd id="cfgPort">—</dd></div>
+        <div><dt>空闲卸载</dt><dd>300 秒</dd></div>
+        <div><dt>开机自启</dt><dd id="cfgAuto">—</dd></div>
+        <div><dt>启动脚本</dt><dd class="path" id="cfgScript">—</dd></div>
+        <div><dt>日志文件</dt><dd class="path" id="cfgLog">—</dd></div>
+      </dl>
+    </section>
+    <section class="panel logs-panel">
+      <div class="panel-head">
+        <span class="panel-no">03</span><h2>服务日志</h2>
+        <label class="switch"><input type="checkbox" id="autoLog" checked> 自动刷新</label>
+      </div>
+      <pre class="logs" id="logs"></pre>
+    </section>
+  </main>
+
+  <footer class="foot">空闲 300 秒自动卸载模型（释放显存与内存），下次请求自动重载 · 控制台关闭不影响模型服务</footer>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var $ = function(id){ return document.getElementById(id); };
+  var state = { autostart: null, busy: false };
+
+  function fmtNum(n){ return (n === null || n === undefined) ? "—" : Number(n).toLocaleString("en-US"); }
+  function tick(){
+    var d = new Date();
+    var p = function(x){ return (x < 10 ? "0" : "") + x; };
+    $("clock").textContent = p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  setInterval(tick, 1000); tick();
+
+  function toast(msg, kind){
+    var el = $("toast");
+    el.textContent = msg || "";
+    el.className = "toast" + (kind ? " " + kind : "");
+  }
+
+  function api(path, method, body){
+    var opts = { method: method || "GET", headers: {} };
+    if (body !== undefined && body !== null){
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function(r){
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+  }
+
+  function render(s){
+    state.autostart = s.autostart || null;
+    var plate = $("plate");
+    if (s.service_up){
+      plate.classList.remove("stopped");
+      $("bigStatus").textContent = "运行中";
+      $("statusSub").textContent = "HTTP 200 · 端口 " + s.config.port + " · " + (s.model_loaded ? "模型已加载，正在占用显存" : "模型空闲已卸载，下次请求自动加载");
+    } else {
+      plate.classList.add("stopped");
+      $("bigStatus").textContent = "已停止";
+      $("statusSub").textContent = "端口 " + s.config.port + " 无响应 · 点击「启动服务」拉起";
+    }
+    $("ctxNum").textContent = s.context ? fmtNum(s.context) : "—";
+    $("modelState").textContent = s.service_up ? (s.model_loaded ? "已加载" : "空闲卸载") : "—";
+    $("pidVal").textContent = s.pid ? String(s.pid) : "—";
+    if (s.strata && s.strata.length){
+      $("memVal").textContent = s.strata[0].mem;
+    } else {
+      $("memVal").textContent = s.service_up ? "未加载" : "—";
+    }
+    $("cfgCtx").textContent = s.config.context + (s.context ? "（" + fmtNum(s.context) + " tokens）" : "");
+    $("cfgMode").textContent = s.config.mode === "balanced" ? "balanced（质量优先）" : s.config.mode;
+    $("cfgPort").textContent = String(s.config.port);
+    $("cfgAuto").textContent = s.autostart ? "已开启" : "未开启";
+    $("cfgScript").textContent = s.config.start_script;
+    $("cfgLog").textContent = s.config.log_file;
+    $("btnAuto").textContent = s.autostart ? "开机自启：已开启（点击关闭）" : "开机自启：未开启（点击开启）";
+    $("btnStart").disabled = state.busy || s.service_up;
+    $("btnStop").disabled = state.busy || !s.service_up;
+    $("btnRestart").disabled = state.busy || !s.service_up;
+    $("btnAuto").disabled = state.busy;
+  }
+
+  function refresh(){
+    return api("/api/status").then(render).catch(function(e){
+      toast("无法连接控制台后端：" + e.message, "err");
+    });
+  }
+
+  var lastLog = "";
+  function loadLogs(){
+    return api("/api/logs?lines=200").then(function(j){
+      var el = $("logs");
+      var txt = (j.lines || []).join("\n");
+      if (txt === lastLog) return;
+      lastLog = txt;
+      var atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+      el.textContent = txt;
+      if (atBottom || el.scrollTop === 0) el.scrollTop = el.scrollHeight;
+    }).catch(function(){});
+  }
+
+  function action(path, busyMsg, body){
+    if (state.busy) return;
+    state.busy = true;
+    toast(busyMsg || "正在执行…");
+    $("btnStart").disabled = $("btnStop").disabled = $("btnRestart").disabled = $("btnAuto").disabled = true;
+    api(path, "POST", body).then(function(j){
+      state.busy = false;
+      toast(j.message || "完成", j.ok === false ? "err" : "ok");
+      return refresh();
+    }).then(function(){ return loadLogs(); }).catch(function(e){
+      state.busy = false;
+      toast("操作失败：" + e.message, "err");
+      refresh();
+    });
+  }
+
+  $("btnStart").addEventListener("click", function(){ action("/api/start", "正在启动服务…"); });
+  $("btnStop").addEventListener("click", function(){ action("/api/stop", "正在停止服务…"); });
+  $("btnRestart").addEventListener("click", function(){ action("/api/restart", "正在重启服务…"); });
+  $("btnRefresh").addEventListener("click", function(){ refresh().then(loadLogs); toast("已刷新"); });
+  $("btnAuto").addEventListener("click", function(){
+    var act = state.autostart ? "remove" : "install";
+    action("/api/autostart", act === "install" ? "正在开启开机自启…" : "正在关闭开机自启…", { action: act });
+  });
+
+  setInterval(function(){
+    if (!state.busy) refresh();
+    if ($("autoLog").checked) loadLogs();
+  }, 2500);
+
+  refresh(); loadLogs();
+})();
+</script>
+</body>
+</html>
