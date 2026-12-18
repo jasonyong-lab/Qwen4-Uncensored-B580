@@ -7,6 +7,8 @@ v0.1.0 Experimental ｜ 个人部署记录与源码，非官方项目
 
 ![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white) ![Intel Arc B580](https://img.shields.io/badge/Intel%20Arc-B580%2012GB-0071C5?logo=intel&logoColor=white) ![Speed](https://img.shields.io/badge/decode-~100%20tok%2Fs-brightgreen) ![Context](https://img.shields.io/badge/context-307K-blue) ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
+![qwen4ctl 控制台](docs/console.png)
+
 
 在 Intel Arc B580 12GB 上本地运行未审查版 Qwen4-35B-A3B（Heretic v3 · UD-IQ4_XS），解码速度约 100 tok/s。包含 Windows SYCL 适配、Rust 控制台与部署指南。
 

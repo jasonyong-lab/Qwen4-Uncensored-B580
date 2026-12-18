@@ -7,6 +7,8 @@ v0.1.0 Experimental | Personal deployment notes and source code, not an official
 
 ![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white) ![Intel Arc B580](https://img.shields.io/badge/Intel%20Arc-B580%2012GB-0071C5?logo=intel&logoColor=white) ![Speed](https://img.shields.io/badge/decode-~100%20tok%2Fs-brightgreen) ![Context](https://img.shields.io/badge/context-307K-blue) ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
+![qwen4ctl console](docs/console.png)
+
 
 Run the uncensored Qwen4-35B-A3B (Heretic v3 · UD-IQ4_XS) locally on an Intel Arc B580 12GB, at roughly 100 tok/s decode speed. Includes Windows SYCL adaptations, a Rust console, and a deployment guide.
 
