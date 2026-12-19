@@ -1,4 +1,8 @@
-//! Windows memory and GPU sampling.
+//! 轻量资源监控：只用 Win32 FFI（GetPerformanceInfo + GlobalMemoryStatusEx + GetProcessMemoryInfo + PDH + 注册表），
+//! 不启动子进程、不常驻额外线程，API 调用量级为微秒。
+//!
+//! 进程内存读取思路取自 Koimsurai/Arke（AGPL-3.0，`crates/platform/src/windows/process.rs::memory_use`），
+//! 改为手写 FFI 以保持 qwen4ctl 零额外依赖。
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct ResSample {
@@ -152,9 +156,53 @@ mod win {
         value: f64,
     }
 
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x2;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const PROCESS_VM_READ: u32 = 0x0010;
+
     extern "system" {
         fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
         fn K32GetPerformanceInfo(info: *mut PerformanceInformation, cb: u32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
         fn RegOpenKeyExW(hkey: Hkey, sub: *const u16, opt: u32, sam: u32, out: *mut Hkey) -> i32;
         fn RegEnumKeyExW(
             hkey: Hkey,
@@ -197,20 +245,89 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-
+    /// 读取指定进程内存（工作集 + 私有提交，基于 GetProcessMemoryInfo，不启子进程）。
     pub fn process_memory(pid: u32) -> Option<ProcMem> {
-        let sample = crate::win_process::query_memory(pid)?;
-        let mib = |v: usize| (v >> 20) as u32;
+        let own = pid == std::process::id();
+        let handle = if own {
+            unsafe { GetCurrentProcess() }
+        } else {
+            let h = unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid)
+            };
+            if h.is_null() {
+                unsafe {
+                    OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid)
+                }
+            } else {
+                h
+            }
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let mut c = ProcessMemoryCounters {
+            cb,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut c, cb) } != 0;
+        if !own {
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+        if !ok {
+            return None;
+        }
+        let to_mb = |bytes: usize| (bytes / (1024 * 1024)) as u32;
         Some(ProcMem {
-            peak_ws_mb: mib(sample.peak_working_set_bytes),
-            ws_mb: mib(sample.working_set_bytes),
-            peak_private_mb: mib(sample.peak_pagefile_bytes),
-            private_mb: mib(sample.pagefile_bytes),
+            peak_ws_mb: to_mb(c.peak_working_set_size),
+            ws_mb: to_mb(c.working_set_size),
+            peak_private_mb: to_mb(c.peak_pagefile_usage),
+            private_mb: to_mb(c.pagefile_usage),
         })
     }
+
+    /// 按镜像名查找进程 PID（Toolhelp32 快照，不启 tasklist 子进程）。
     pub fn find_process_pid(exe: &str) -> Option<u32> {
-        crate::win_process::first_matching_pid_ascii(std::ffi::OsStr::new(exe)).ok().flatten()
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == (-1isize as *mut c_void) {
+                return None;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut found = None;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.sz_exe_file.len());
+                    let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                    if name.eq_ignore_ascii_case(exe) {
+                        found = Some(entry.th32_process_id);
+                        break;
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            found
+        }
     }
+
     /// 从注册表读显卡总显存（字节）：显示类键下各子键的 qwMemorySize 取最大。
     fn total_vram_bytes() -> u64 {
         let class = wide(

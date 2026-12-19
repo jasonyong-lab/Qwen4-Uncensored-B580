@@ -253,8 +253,10 @@ impl GuardState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryOutcome {
+    /// 前置检查没通过（端口上是别的程序、入口代码不一致等）：什么都没动
+    PreflightRefused(String),
     CancelledBeforeStop,
     InFlightTimeout,
     SaveFailed,

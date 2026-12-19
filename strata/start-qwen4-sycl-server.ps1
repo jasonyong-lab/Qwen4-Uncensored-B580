@@ -83,16 +83,24 @@ if ($AutoVram -ne 0) {
             if ($m -and [int64]$m -gt $total) { $total = [int64]$m }
         }
         if ($total -gt 0) {
-            $used = 0.0
-            $s = Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue
-            if ($s) { $used = ($s.CounterSamples | Measure-Object -Property CookedValue -Sum).Sum }
+            # 显存探测失败必须拒绝启动，不能把不可用的计数器当成已用 0 MB。
+            $s = Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop
+            $samples = @($s.CounterSamples)
+            if ($samples.Count -eq 0) { throw 'Get-Counter returned no GPU adapter memory samples' }
+            $used = ($samples | Measure-Object -Property CookedValue -Sum).Sum
+            if ($null -eq $used -or $used -lt 0) { throw 'Get-Counter returned invalid GPU adapter memory usage' }
             $free = [int64][Math]::Floor(($total - $used) / 1MB)
+        } else {
+            throw 'GPU dedicated memory size unavailable'
         }
     } catch {
         $probeError = $_.Exception.Message
     }
     # engine fixed load ~4600 MiB, ~1.63 MiB per expert slot; keep reserve free
     $plan = Get-ExpertCachePlan -FreeMiB $free -Requested $cache -ReserveMiB $reserve
+    if ($probeError) {
+        $plan = [pscustomobject]@{ Status = "error"; Chosen = $null; Reason = "VRAM probe failed" }
+    }
     if ($plan.Status -ne "ok") {
         $detail = if ($probeError) { "$($plan.Reason): $probeError" } else { $plan.Reason }
         Write-Host "ERROR: VRAM budget check failed: $detail; refusing to write $runCfg or start the service." -ForegroundColor Red

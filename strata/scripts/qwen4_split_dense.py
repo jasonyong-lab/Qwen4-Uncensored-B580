@@ -82,13 +82,13 @@ class Reader:
 def read_header(path):
     """Returns (version, n_kv, kv_bytes, numbers, tensors, data_start, align, kv_entries)."""
     with open(path, "rb") as f:
-        if f.read(4) != b"GGUF":
-            raise SystemExit(f"{path}: not a GGUF")
-        version = struct.unpack("<I", f.read(4))[0]
-        n_tensors = struct.unpack("<Q", f.read(8))[0]
-        n_kv = struct.unpack("<Q", f.read(8))[0]
-        kv_start = 24
         r = Reader(f)
+        if r.raw(4) != b"GGUF":
+            raise SystemExit(f"{path}: not a GGUF")
+        version = struct.unpack("<I", r.raw(4))[0]
+        n_tensors = struct.unpack("<Q", r.raw(8))[0]
+        n_kv = struct.unpack("<Q", r.raw(8))[0]
+        kv_start = 24
         numbers = {}
         kv_entries = []
         for _ in range(n_kv):
@@ -120,6 +120,8 @@ def read_header(path):
     with open(path, "rb") as f:
         f.seek(kv_start)
         kv_bytes = f.read(kv_end - kv_start)
+        if len(kv_bytes) != kv_end - kv_start:
+            raise EOFError(f"{path}: short read in KV block")
     return version, n_kv, kv_bytes, numbers, tensors, data_start, align, kv_entries
 
 
@@ -170,6 +172,8 @@ def write_sidecar(shard1, out):
     with open(shard1, "rb") as f:
         f.seek(kv_start)
         orig = f.read(kv_end - kv_start)
+        if len(orig) != kv_end - kv_start:
+            raise EOFError(f"{shard1}: short read in KV block")
     parts = []
     for e in kv_entries:
         if e["key"] == "general.architecture":
@@ -371,6 +375,8 @@ def dense_mode(pack, shard1):
             rb = ne0 // 32 * 34
             src.seek(data_start + t["off"])
             raw = src.read(rb * ne1)
+            if len(raw) != rb * ne1:
+                raise EOFError(f"{merged_name}: short read")
             bf = np.frombuffer(q8_0_rows_to_bf16(raw, ne0), dtype=np.uint16)
             del raw
             for suffix, lo, hi in parts:

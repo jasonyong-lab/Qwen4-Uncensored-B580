@@ -572,27 +572,41 @@ pub(crate) fn extract_message_content(json: &str) -> Option<String> {
     let ci = json.find("\"choices\"")?;
     let tail = &json[ci..];
     let mi = tail.find("\"message\"")?;
-    let m = &tail[mi..];
-    let key = "\"content\":\"";
-    let start = m.find(key)? + key.len();
-    let bytes = m.as_bytes();
-    let mut i = start;
-    let mut esc = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if esc {
-            esc = false;
-        } else if b == b'\\' {
-            esc = true;
-        } else if b == b'"' {
-            break;
+    let m = &tail[mi + "\"message\"".len()..];
+    let key = "\"content\"";
+    let mut pos = 0;
+    while let Some(off) = m[pos..].find(key) {
+        let k = pos + off;
+        let after_key = &m[k + key.len()..];
+        let Some(after_colon) = after_key.trim_start().strip_prefix(':') else {
+            pos = k + key.len();
+            continue;
+        };
+        let rest = after_colon.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            pos = k + key.len();
+            continue;
+        };
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        let mut esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                break;
+            }
+            i += 1;
         }
-        i += 1;
+        if i >= bytes.len() {
+            return None;
+        }
+        return Some(json_unescape(&rest[..i]));
     }
-    if i >= bytes.len() {
-        return None;
-    }
-    Some(json_unescape(&m[start..i]))
+    None
 }
 
 fn dechunk(mut b: &[u8]) -> Vec<u8> {
@@ -748,13 +762,29 @@ pub fn ocr_vlm(path: &Path) -> Option<String> {
     }
 }
 
-/// 用系统内置 OCR 识别图片文字；失败返回 None
-fn ocr_win(path: &Path) -> Option<String> {
+static OCR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 识别的三种结果：有文字、没有文字、识别失败（原因可见）
+#[derive(Clone, Debug, PartialEq)]
+pub enum OcrResult {
+    Text(String),
+    NoText,
+    Failed(String),
+}
+
+/// 用系统内置 OCR 识别图片文字。
+/// Ok(None) = 识别成功但图上没有文字；Err = 识别本身失败（引擎缺失、脚本被拦截……）。
+/// 脚本和输出文件每次调用各用各的名字：并发识别多张图时不会互相覆盖。
+fn ocr_win(path: &Path) -> Result<Option<String>, String> {
     let dir = std::env::temp_dir();
-    let stamp = std::process::id();
+    let stamp = format!(
+        "{}_{}",
+        std::process::id(),
+        OCR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let script = dir.join(format!("qwen4ocr_{stamp}.ps1"));
     let out = dir.join(format!("qwen4ocr_{stamp}.txt"));
-    std::fs::write(&script, OCR_PS).ok()?;
+    std::fs::write(&script, OCR_PS).map_err(|e| format!("无法写入识别脚本：{e}"))?;
     let status = Command::new("powershell")
         .args([
             "-NoProfile",
@@ -788,19 +818,43 @@ fn ocr_win(path: &Path) -> Option<String> {
     }
     let _ = std::fs::remove_file(&out);
     if !ok {
-        return None;
+        let why = match &status {
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                format!("识别进程退出码 {:?}{}", o.status.code(), if first.is_empty() { String::new() } else { format!("：{}", first.chars().take(120).collect::<String>()) })
+            }
+            Err(e) => format!("无法启动识别进程：{e}"),
+        };
+        return Err(why);
     }
     let t = text.trim().to_string();
-    if t.is_empty() {
-        None
-    } else {
-        Some(t)
+    Ok(if t.is_empty() { None } else { Some(t) })
+}
+
+/// OCR 入口：优先学校 Qwen3-VL-32B 视觉模型，失败回退 Windows 内置 OCR。
+/// 隔离候选不外发：只用本机 Windows OCR。
+pub fn ocr_outcome(path: &Path) -> OcrResult {
+    let local = || match ocr_win(path) {
+        Ok(Some(t)) => OcrResult::Text(t),
+        Ok(None) => OcrResult::NoText,
+        Err(e) => OcrResult::Failed(e),
+    };
+    if crate::isolated_enabled() {
+        return local();
+    }
+    match ocr_vlm(path) {
+        Some(t) if !t.trim().is_empty() => OcrResult::Text(t),
+        _ => local(),
     }
 }
 
-/// OCR 入口：优先学校 Qwen3-VL-32B 视觉模型，失败回退 Windows 内置 OCR
+/// OCR 入口（命令行用）：有文字返回 Some，没有文字或识别失败返回 None
 pub fn ocr(path: &Path) -> Option<String> {
-    ocr_vlm(path).or_else(|| ocr_win(path))
+    match ocr_outcome(path) {
+        OcrResult::Text(t) => Some(t),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1916,5 +1970,20 @@ pub fn run_cli(mode: &str, out: &Path, delay_ms: u64, restore: isize) -> i32 {
         0
     } else {
         2
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::extract_message_content;
+
+    #[test]
+    fn extracts_content_with_json_whitespace() {
+        let spaced = r#"{"choices": [{"message": {"role": "assistant", "content" : "OK"}}]}"#;
+        assert_eq!(extract_message_content(spaced).as_deref(), Some("OK"));
+        let empty = r#"{"choices":[{"message":{"content" : ""}}]}"#;
+        assert_eq!(extract_message_content(empty).as_deref(), Some(""));
+        let escaped = r#"{"choices":[{"message":{"content":"a\"b"}}]}"#;
+        assert_eq!(extract_message_content(escaped).as_deref(), Some("a\"b"));
     }
 }

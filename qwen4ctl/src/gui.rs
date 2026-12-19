@@ -2,7 +2,7 @@
 //! 设计方向：克制的深色工作台（单一字族 + 等宽数据 + 清晰层级），支持控制台 / 对话 双标签页。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
@@ -20,12 +20,24 @@ use egui::{
 };
 
 use crate::{
-    autostart_cached, autostart_set, cmd_start, cmd_start_cancellable, cmd_stop, current_run_state,
+    autostart_cached, autostart_set, cmd_start_cancellable, cmd_stop, collect_facts, current_run_state, intent_of,
+    real_io, service_allowed, values_of,
     health, invalidate_autostart_cache, port_pid, save_conf, set_default_effort, verify_generation,
     Config, Health,
 };
+use crate::agent::{self, AgentEvent, AgentHandle, AgentMeta, AgentMode, AgentPendingPerm, WriteProposal};
 use crate::monitor::{ram_pressure, vram_pressure, Pressure};
 use crate::recovery::{self, GuardState, RecoveryIo, RecoveryOutcome};
+
+/// P1 验收的 QA 场景（隔离候选专用，见文件头说明）
+#[path = "qa_p1.rs"]
+mod qa_p1;
+#[path = "qa_p2.rs"]
+mod qa_p2;
+#[path = "qa_agent.rs"]
+mod qa_agent;
+#[path = "agent_ui.rs"]
+mod agent_ui;
 
 // ---- 配色（macOS 深色系统色板）----
 const BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x19);
@@ -56,14 +68,15 @@ fn ring_track() -> Color32 {
     Color32::from_rgba_unmultiplied(128, 128, 128, 51)
 }
 
-/// 上下文用量：总量 + 分类（名称 / 颜色 / tokens）
+/// 上下文用量：总量 + 分类（名称 / 颜色 / tokens）+ 组装计划（请求构造与界面预估共用）
 struct CtxUsage {
     used: u64,
     limit: u64,
     cats: Vec<(&'static str, Color32, u64)>,
+    plan: CtxPlan,
 }
 
-const ICON_RGBA: &[u8] = &[0; 64 * 64 * 4];
+const ICON_RGBA: &[u8] = include_bytes!("icon64.rgba");
 
 // ---------------------------------------------------------------------------
 // 基础数据结构
@@ -91,6 +104,35 @@ struct Settings {
     context: String,
     mode: String,
     idle: u32,
+    /// 路由模式与上下文档位的可选值：来自启动脚本的声明（见 preflight.rs），界面不另写一份
+    supported_modes: Vec<String>,
+    supported_contexts: Vec<String>,
+    /// 界面偏好文件（与服务配置分开）
+    ui_prefs: PathBuf,
+}
+
+/// 设置页快速选择的上下文档位：启动脚本支持的 ∩ 常用几个，外加当前值（如果它受支持）
+fn display_contexts(supported: &[String], current: &str) -> Vec<String> {
+    let mut v: Vec<String> = ["64k", "128k", "256k", "300k", "512k"]
+        .iter()
+        .map(|s| s.to_string())
+        .filter(|s| supported.iter().any(|x| x == s))
+        .collect();
+    if !current.is_empty() && supported.iter().any(|x| x == current) && !v.iter().any(|x| x == current) {
+        v.push(current.to_string());
+    }
+    if v.is_empty() {
+        v = crate::preflight::KNOWN_CONTEXTS.iter().map(|s| s.to_string()).collect();
+    }
+    v
+}
+
+/// 「上下文档位 256k → 300k，空闲卸载 300s → 600s」
+fn changes_text(c: &[(&'static str, String, String)]) -> String {
+    if c.is_empty() {
+        return "没有变化".to_string();
+    }
+    c.iter().map(|(n, o, v)| format!("{n} {o} → {v}")).collect::<Vec<_>>().join("，")
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -111,6 +153,101 @@ struct LogEntry {
     text: String,
 }
 
+/// 一轮回答的终态：只有 Completed 才算正常完成；其余都要让用户看出区别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnEnd {
+    /// finish_reason=stop、收到了结束标记、正文非空
+    Completed,
+    /// 用户主动停止
+    Cancelled,
+    /// 正常结束但正文为空（只有思考，或全是空白）
+    Empty,
+    /// 模型给出的是工具调用而不是正文（控制台不执行工具）
+    ToolCall,
+    /// finish_reason=length：达到输出上限
+    Truncated,
+    /// 连接在结束标记之前断开
+    Broken,
+    /// 收到了无法解析的帧
+    ParseError,
+    /// 服务端在流里报告了错误
+    ServerError,
+    /// 长时间没有新内容
+    TimedOut,
+    /// 请求本身失败（连不上、HTTP 错误等）
+    Failed,
+    /// 复读被截断
+    LoopCut,
+}
+
+impl Default for TurnEnd {
+    fn default() -> Self {
+        TurnEnd::Completed
+    }
+}
+
+impl TurnEnd {
+    fn label(self) -> &'static str {
+        match self {
+            TurnEnd::Completed => "",
+            TurnEnd::Cancelled => "已停止",
+            TurnEnd::Empty => "空回答",
+            TurnEnd::ToolCall => "工具调用",
+            TurnEnd::Truncated => "达到输出上限",
+            TurnEnd::Broken => "连接中断",
+            TurnEnd::ParseError => "收到无法解析的内容",
+            TurnEnd::ServerError => "服务端错误",
+            TurnEnd::TimedOut => "无进展超时",
+            TurnEnd::Failed => "请求失败",
+            TurnEnd::LoopCut => "复读已截断",
+        }
+    }
+
+    /// 这一轮算不算「正常完成」——只有这时才自动发送队列里的下一条
+    fn is_normal(self) -> bool {
+        matches!(self, TurnEnd::Completed)
+    }
+
+    /// 落盘用的终态编号（写进会话文件统计列的第 6 项）
+    fn code(self) -> u8 {
+        match self {
+            TurnEnd::Completed => 0,
+            TurnEnd::Cancelled => 1,
+            TurnEnd::Empty => 2,
+            TurnEnd::ToolCall => 3,
+            TurnEnd::Truncated => 4,
+            TurnEnd::Broken => 5,
+            TurnEnd::ParseError => 6,
+            TurnEnd::ServerError => 7,
+            TurnEnd::TimedOut => 8,
+            TurnEnd::Failed => 9,
+            TurnEnd::LoopCut => 10,
+        }
+    }
+
+    /// 这一轮的内容要不要作为「模型说过的话」发给模型：半截的、失败的、空的不算
+    fn history_ok(self) -> bool {
+        matches!(self, TurnEnd::Completed | TurnEnd::ToolCall | TurnEnd::LoopCut)
+    }
+
+    fn from_code(c: u8) -> Option<TurnEnd> {
+        Some(match c {
+            0 => TurnEnd::Completed,
+            1 => TurnEnd::Cancelled,
+            2 => TurnEnd::Empty,
+            3 => TurnEnd::ToolCall,
+            4 => TurnEnd::Truncated,
+            5 => TurnEnd::Broken,
+            6 => TurnEnd::ParseError,
+            7 => TurnEnd::ServerError,
+            8 => TurnEnd::TimedOut,
+            9 => TurnEnd::Failed,
+            10 => TurnEnd::LoopCut,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct ChatStats {
     ttft_ms: u64,
@@ -118,17 +255,49 @@ struct ChatStats {
     prompt_tokens: u32,
     completion_tokens: u32,
     cancelled: bool,
+    end: TurnEnd,
+    /// 终态的说明（服务端错误原文、无法解析的帧、超时秒数……）
+    note: String,
+    /// P2：从点击发送（单调时钟）起算的里程碑毫秒；未发生的阶段保持 None，不填 0
+    queued_ms: Option<u64>,
+    prepared_ms: Option<u64>,
+    first_delta_ms: Option<u64>,
+    first_visible_ms: Option<u64>,
+    first_tool_ms: Option<u64>,
+    end_ms: Option<u64>,
+    cancel_ms: Option<u64>,
+    /// 服务端是否在 usage 帧里报告过 token（false 时不把分片数当 token）
+    usage_reported: bool,
 }
 
-/// 附加的文本文件（随用户消息一起注入上下文）
+/// 附加的文本文件（随用户消息一起注入上下文）。
+/// content 是附加那一刻读到的内容；src 记得它来自哪个文件，发送前核对有没有消失或被改。
 #[derive(Clone, Default)]
 struct Attach {
     name: String,
     content: String,
+    src: Option<AttachSrc>,
 }
 
-/// 待发送的截图附件（缩略图 + OCR 文字）
+#[derive(Clone)]
+struct AttachSrc {
+    path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+/// 识别结果：无文字与识别失败必须分开
+#[derive(Clone, Debug, PartialEq)]
+enum OcrOutcome {
+    Text(String),
+    NoText,
+    Failed(String),
+}
+
+/// 待发送的截图附件（缩略图 + OCR 文字）。id 在整个进程里唯一，识别结果按 id 找回自己的卡片。
+#[derive(Clone)]
 struct ShotItem {
+    id: u64,
     name: String,
     path: String,
     w: u32,
@@ -136,6 +305,54 @@ struct ShotItem {
     tex: Option<egui::TextureHandle>,
     ocr: Option<String>,
     ocr_pending: bool,
+    /// 识别失败的原因（与「没有文字」区分）
+    ocr_failed: Option<String>,
+}
+
+impl ShotItem {
+    fn ocr_state_label(&self) -> &'static str {
+        if self.ocr_pending {
+            "识别中"
+        } else if self.ocr_failed.is_some() {
+            "失败"
+        } else if self.ocr.as_ref().map(|t| !t.trim().is_empty()).unwrap_or(false) {
+            "有文字"
+        } else {
+            "无文字"
+        }
+    }
+}
+
+/// 排队的一条消息在入队那一刻的内容（文字另存在 pending_prompts）
+#[derive(Clone, Default)]
+struct QueuedMeta {
+    attachments: Vec<Attach>,
+    shots: Vec<ShotItem>,
+    effort: String,
+    max_tokens: u32,
+    /// 入队那一刻的单调时钟起点（排队耗时算在用户等待里）
+    click_at: Option<Instant>,
+}
+
+/// 发送被推迟（等图片识别）时暂存的草稿
+#[derive(Default)]
+struct QueuedDraft {
+    input: String,
+    attachments: Vec<Attach>,
+    shots: Vec<ShotItem>,
+    effort: String,
+    max_tokens: u32,
+}
+
+/// 某个会话里还没发出的东西：草稿、附件、图片卡片和它自己的队列
+#[derive(Default)]
+struct ConvDraft {
+    input: String,
+    attachments: Vec<Attach>,
+    shots: Vec<ShotItem>,
+    queue: Vec<String>,
+    meta: Vec<QueuedMeta>,
+    paused: bool,
 }
 
 /// 进行中的截图子进程
@@ -168,6 +385,8 @@ struct ChatMsg {
     alt_idx: usize,
     /// 缓存：本消息上次渲染的内容版本（用于虚拟列表失效）
     rev: u64,
+    /// 显式固定的关键约束：预算不足时仍保留，并在界面/气泡里标出
+    pinned: bool,
 }
 
 impl ChatMsg {
@@ -183,6 +402,7 @@ impl ChatMsg {
             alts: Vec::new(),
             alt_idx: 0,
             rev: 1,
+            pinned: false,
         }
     }
     fn assistant() -> Self {
@@ -197,6 +417,7 @@ impl ChatMsg {
             alts: Vec::new(),
             alt_idx: 0,
             rev: 1,
+            pinned: false,
         }
     }
     /// 把当前激活内容同步回候选列表
@@ -281,8 +502,16 @@ impl Default for ChatParams {
 /// 对话固定配置：输出上限 16K，采样走官方模型卡默认值，仅保留 High / XHigh 两档
 const CHAT_MAX_TOKENS: u32 = 16384;
 
+/// 发送时最多等图片文字识别这么久（秒）；超时就按「没有等待识别」发出并说明
+const OCR_WAIT_SECS: u64 = 20;
+
 fn norm_effort(e: &str) -> String {
     if e == "xhigh" { "xhigh".to_string() } else { "high".to_string() }
+}
+
+/// 单调时钟差值（毫秒），里程碑统一用它计算
+fn ms_since(click_at: Instant, at: Instant) -> u64 {
+    at.saturating_duration_since(click_at).as_millis() as u64
 }
 
 struct LogState {
@@ -339,6 +568,8 @@ enum Cmd {
         system: String,
         max_tokens: u32,
         params: ChatParams,
+        /// 点击发送（或入队那一刻）的单调时钟起点，用来把排队/准备/模型耗时分开
+        click_at: Instant,
     },
     CancelChat,
     Warmup,
@@ -394,7 +625,7 @@ fn collect_status(cfg: &Config, prev: Option<&StatusInfo>, refresh_proc: bool) -
         context,
         pid,
         strata_mem,
-        autostart: autostart_cached(),
+        autostart: if crate::isolated_enabled() { None } else { autostart_cached() },
         port: cfg.port,
         ctx_label: cfg.context.clone(),
         mode: cfg.mode.clone(),
@@ -405,11 +636,15 @@ fn collect_status(cfg: &Config, prev: Option<&StatusInfo>, refresh_proc: bool) -
 }
 
 fn settings_of(cfg: &Config) -> Settings {
+    let script = crate::preflight::script_fact(&cfg.start_script);
     Settings {
         effort: cfg.effort.clone(),
         context: cfg.context.clone(),
         mode: cfg.mode.clone(),
         idle: cfg.idle_unload_s,
+        supported_modes: script.modes(),
+        supported_contexts: script.contexts(),
+        ui_prefs: crate::uiprefs::UiPrefs::path_for(&cfg.conf_path),
     }
 }
 
@@ -531,6 +766,7 @@ struct ConvData {
     system: String,
     params: ChatParams,
     msgs: Vec<ChatMsg>,
+    agent: AgentMeta,
 }
 
 fn read_conv(dir: &std::path::Path, id: u64) -> Option<ConvData> {
@@ -543,6 +779,7 @@ fn read_conv(dir: &std::path::Path, id: u64) -> Option<ConvData> {
         system: String::new(),
         params: ChatParams::default(),
         msgs: Vec::new(),
+        agent: AgentMeta::default(),
     };
     for line in text.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
@@ -552,6 +789,12 @@ fn read_conv(dir: &std::path::Path, id: u64) -> Option<ConvData> {
         match parts[0] {
             "#T" => d.title = unesc_field(parts.get(1).copied().unwrap_or("")),
             "#W" => d.workspace = unesc_field(parts.get(1).copied().unwrap_or("")),
+            "#G" => d.agent.mode = AgentMode::from_str(parts.get(1).copied().unwrap_or("")),
+            "#A" => d.agent.session_id = unesc_field(parts.get(1).copied().unwrap_or("")),
+            "#B" => d.agent.backend = unesc_field(parts.get(1).copied().unwrap_or("")),
+            "#O" => d.agent.model = unesc_field(parts.get(1).copied().unwrap_or("")),
+            "#Q" => d.agent.permission = unesc_field(parts.get(1).copied().unwrap_or("")),
+            "#Z" => d.agent.last_status = unesc_field(parts.get(1).copied().unwrap_or("")),
             "#E" => d.effort = parts.get(1).copied().unwrap_or("high").to_string(),
             "#M" => d.max_tokens = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(8192),
             "#S" => d.system = unesc_field(parts.get(1).copied().unwrap_or("")),
@@ -626,8 +869,15 @@ fn read_conv(dir: &std::path::Path, id: u64) -> Option<ConvData> {
                         last.attach.push(Attach {
                             name: unesc_field(parts[1]),
                             content: unesc_field(parts[2]),
+                            src: None,
                         });
                     }
+                }
+            }
+            "L" => {
+                // 固定约束标记，归属于上一条消息；旧版本会忽略未知行
+                if let Some(last) = d.msgs.last_mut() {
+                    last.pinned = parts.get(1).copied() == Some("1");
                 }
             }
             _ => {}
@@ -662,36 +912,70 @@ fn load_legacy_chat(path: &std::path::Path) -> Vec<ChatMsg> {
 /// 单个会话落盘时保留的最大消息数（此前是 60，长对话重开会话会静默丢历史）
 const MAX_PERSIST_MSGS: usize = 5000;
 
-/// 序列化统计：`ttft,total,prompt,completion,cancelled`；无统计时返回 None
+fn opt_u64(v: Option<u64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}
+
+/// 序列化统计：前 6 列保持旧格式 `ttft,total,prompt,completion,cancelled,end`，
+/// 其后追加 P2 里程碑（空串 = 该阶段未发生）与 usage_reported；无统计时返回 None
 fn stats_field(s: &Option<ChatStats>) -> Option<String> {
     s.as_ref().map(|v| {
         format!(
-            "{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             v.ttft_ms,
             v.total_ms,
             v.prompt_tokens,
             v.completion_tokens,
-            if v.cancelled { 1 } else { 0 }
+            if v.cancelled { 1 } else { 0 },
+            v.end.code(),
+            opt_u64(v.queued_ms),
+            opt_u64(v.prepared_ms),
+            opt_u64(v.first_delta_ms),
+            opt_u64(v.first_visible_ms),
+            opt_u64(v.first_tool_ms),
+            opt_u64(v.end_ms),
+            opt_u64(v.cancel_ms),
+            if v.usage_reported { 1 } else { 0 }
         )
     })
 }
 
-/// 解析统计列；旧文件没有第 4 列时返回 None（向后兼容）
+fn parse_opt_u64(p: &[&str], i: usize) -> Option<u64> {
+    p.get(i).and_then(|x| if x.is_empty() { None } else { x.parse().ok() })
+}
+
+/// 解析统计列；旧文件没有这一列时返回 None（向后兼容）。支持旧 5/6 列和新 14 列。
 fn parse_stats_field(s: Option<&str>) -> Option<ChatStats> {
     let s = s?;
     let p: Vec<&str> = s.split(',').collect();
-    if p.len() != 5 {
+    if !(5..=14).contains(&p.len()) {
         return None;
     }
+    let cancelled = p[4] == "1";
+    let prompt_tokens: u32 = p[2].parse().ok()?;
+    let completion_tokens: u32 = p[3].parse().ok()?;
     Some(ChatStats {
         ttft_ms: p[0].parse().ok()?,
         total_ms: p[1].parse().ok()?,
-        prompt_tokens: p[2].parse().ok()?,
-        completion_tokens: p[3].parse().ok()?,
-        cancelled: p[4] == "1",
+        prompt_tokens,
+        completion_tokens,
+        cancelled,
+        // 旧文件没有终态列：只能按「被取消 / 其余算完成」还原
+        end: p.get(5).and_then(|e| if e.is_empty() { None } else { e.parse::<u8>().ok() }).and_then(TurnEnd::from_code)
+            .unwrap_or(if cancelled { TurnEnd::Cancelled } else { TurnEnd::Completed }),
+        note: String::new(),
+        queued_ms: parse_opt_u64(&p, 6),
+        prepared_ms: parse_opt_u64(&p, 7),
+        first_delta_ms: parse_opt_u64(&p, 8),
+        first_visible_ms: parse_opt_u64(&p, 9),
+        first_tool_ms: parse_opt_u64(&p, 10),
+        end_ms: parse_opt_u64(&p, 11),
+        cancel_ms: parse_opt_u64(&p, 12),
+        usage_reported: p.get(13).copied() == Some("1") || prompt_tokens > 0 || completion_tokens > 0,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_conv(
     dir: &std::path::Path,
     id: u64,
@@ -704,6 +988,23 @@ fn write_conv(
     params: &ChatParams,
     msgs: &[ChatMsg],
 ) {
+    write_conv_meta(dir, id, title, workspace, updated, effort, max_tokens, system, params, msgs, &AgentMeta::default());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_conv_meta(
+    dir: &std::path::Path,
+    id: u64,
+    title: &str,
+    workspace: &str,
+    updated: u64,
+    effort: &str,
+    max_tokens: u32,
+    system: &str,
+    params: &ChatParams,
+    msgs: &[ChatMsg],
+    agent: &AgentMeta,
+) {
     let _ = std::fs::create_dir_all(dir);
     let mut out = String::new();
     out.push_str("#T\t");
@@ -711,6 +1012,24 @@ fn write_conv(
     out.push('\n');
     out.push_str("#W\t");
     out.push_str(&esc_field(workspace));
+    out.push('\n');
+    out.push_str("#G\t");
+    out.push_str(agent.mode.as_str());
+    out.push('\n');
+    out.push_str("#A\t");
+    out.push_str(&esc_field(&agent.session_id));
+    out.push('\n');
+    out.push_str("#B\t");
+    out.push_str(&esc_field(&agent.backend));
+    out.push('\n');
+    out.push_str("#O\t");
+    out.push_str(&esc_field(&agent.model));
+    out.push('\n');
+    out.push_str("#Q\t");
+    out.push_str(&esc_field(&agent.permission));
+    out.push('\n');
+    out.push_str("#Z\t");
+    out.push_str(&esc_field(&agent.last_status));
     out.push('\n');
     out.push_str(&format!("#U\t{updated}\n"));
     out.push_str(&format!("#E\t{effort}\n"));
@@ -750,6 +1069,9 @@ fn write_conv(
             out.push_str(&st);
         }
         out.push('\n');
+        if m.pinned {
+            out.push_str("L\t1\n");
+        }
         if m.is_user {
             for f in &m.attach {
                 out.push_str("F\t");
@@ -779,11 +1101,19 @@ fn write_conv(
     let _ = std::fs::write(conv_path(dir, id), out);
 }
 
-fn pick_folder(initial: &str) -> Option<String> {
-    let script = std::path::Path::new(r"examples/qwen4-deploy/pick-folder.ps1");
-    if !script.exists() {
-        return None;
+/// 文件/目录选择器脚本的位置：原程序用部署根目录下的脚本；隔离候选只认 exe 同目录的脚本，
+/// 找不到就不提供选择器（不会去读部署根目录）。
+fn pick_script(name: &str) -> Option<PathBuf> {
+    if crate::isolated_enabled() {
+        let p = std::env::current_exe().ok()?.parent().map(|d| d.join(name))?;
+        return p.exists().then_some(p);
     }
+    let p = crate::install_dir().join(name);
+    p.exists().then_some(p)
+}
+
+fn pick_folder(initial: &str) -> Option<String> {
+    let script = pick_script("pick-folder.ps1")?;
     let mut cmd = std::process::Command::new(["power", "shell"].concat());
     cmd.args([
         "-NoProfile",
@@ -931,15 +1261,399 @@ fn short_ws(p: &str) -> String {
 }
 
 /// 发往模型时把用户消息与附件拼成带文件块的文本
-fn user_content(m: &ChatMsg) -> String {
-    if m.attach.is_empty() {
-        return m.text.clone();
+fn user_content_with(text: &str, attach: &[Attach]) -> String {
+    if attach.is_empty() {
+        return text.to_string();
     }
-    let mut s = m.text.clone();
-    for f in &m.attach {
+    let mut s = text.to_string();
+    for f in attach {
         s.push_str(&format!("\n\n<file name=\"{}\">\n{}\n</file>", f.name, f.content));
     }
     s
+}
+
+fn user_content(m: &ChatMsg) -> String {
+    user_content_with(&m.text, &m.attach)
+}
+
+// ---------------------------------------------------------------------------
+// P2：统一的上下文组装（请求体与界面预估共用）
+// ---------------------------------------------------------------------------
+
+/// 当前对话请求体不发送 tools 定义，因此工具定义占用为 0；保留该字段以便以后加工具时一起扣。
+const CTX_TOOL_DEFS_EST: u64 = 0;
+/// 每条消息的角色/分隔开销估算（tokens）
+const CTX_MSG_OVERHEAD: u64 = 4;
+/// 估算余量：有效上限的 5%（至少 16 tokens）
+const CTX_MARGIN_PERCENT: u64 = 5;
+
+/// 解析上下文档位（如 "300k" / "1m" / "65536"）为 tokens 上限
+fn parse_ctx_limit(label: &str) -> Option<u64> {
+    let s = label.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let (num, mult) = if let Some(n) = s.strip_suffix('m') {
+        (n, 1024u64 * 1024)
+    } else if let Some(n) = s.strip_suffix('k') {
+        (n, 1024u64)
+    } else {
+        (s.as_str(), 1u64)
+    };
+    let v: u64 = num.trim().parse().ok()?;
+    let total = v.saturating_mul(mult);
+    (total > 0).then_some(total)
+}
+
+#[derive(Clone, Copy, Default)]
+struct CtxLastActual {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_ms: u64,
+    usage_reported: bool,
+}
+
+#[derive(Clone, Default)]
+struct CtxPlan {
+    /// 实际发给模型的 history（不含 system，system 仍由 build_chat_body 生成）
+    history: Vec<(String, String)>,
+    effective_limit: u64,
+    system_tokens: u64,
+    tool_tokens: u64,
+    output_reserve: u64,
+    margin_tokens: u64,
+    budget_for_history: u64,
+    history_tokens: u64,
+    attachment_tokens: u64,
+    conversation_tokens: u64,
+    estimated_send_total: u64,
+    last_actual: Option<CtxLastActual>,
+    /// 已省略的轮次范围（闭区间，按用户轮次 1-based 编号，相邻合并）
+    omitted: Vec<(usize, usize)>,
+    omitted_rounds: usize,
+    conflict: Option<String>,
+    pinned_rounds: Vec<usize>,
+    over_budget: bool,
+}
+
+impl CtxPlan {
+    fn omitted_label(&self) -> String {
+        if self.omitted.is_empty() {
+            return "未省略".into();
+        }
+        let parts: Vec<String> = self
+            .omitted
+            .iter()
+            .map(|(a, b)| if a == b { format!("第{a}轮") } else { format!("第{a}–{b}轮") })
+            .collect();
+        format!("已省略{}（共{}轮）", parts.join("、"), self.omitted_rounds)
+    }
+
+    fn summary_boundary_note(&self) -> Option<String> {
+        if self.omitted.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{}；原记录仍在对话里可查看，固定项已保留；未实现自动摘要，可固定关键轮次或开启新会话。",
+                self.omitted_label()
+            ))
+        }
+    }
+}
+
+/// 上下文气泡的分列文案（QA 也直接检查这些行，确保界面与 plan 同口径）
+fn ctx_plan_lines(plan: &CtxPlan) -> Vec<(String, bool)> {
+    let mut v: Vec<(String, bool)> = Vec::new();
+    v.push((
+        format!(
+            "本次预计发送：约 {} tokens（客户端估算）",
+            fmt_tokens_wb(plan.estimated_send_total)
+        ),
+        false,
+    ));
+    match &plan.last_actual {
+        Some(a) => v.push((
+            format!(
+                "上次实际用量：输入 {} + 输出 {} = {} tokens（服务端 usage）",
+                fmt_tokens_wb(a.prompt_tokens),
+                fmt_tokens_wb(a.completion_tokens),
+                fmt_tokens_wb(a.prompt_tokens + a.completion_tokens)
+            ),
+            false,
+        )),
+        None => v.push(("上次实际用量：暂无服务端 usage 记录".into(), false)),
+    }
+    v.push((
+        format!("附件占用：约 {} tokens（估算）", fmt_tokens_wb(plan.attachment_tokens)),
+        false,
+    ));
+    v.push((
+        format!(
+            "有效上限 {}（控制器配置与服务端上报取小）",
+            fmt_tokens_wb(plan.effective_limit)
+        ),
+        false,
+    ));
+    v.push((
+        format!(
+            "已扣：系统 {} · 工具定义 {} · 输出预留 {} · 估算余量 {}",
+            fmt_tokens_wb(plan.system_tokens),
+            fmt_tokens_wb(plan.tool_tokens),
+            fmt_tokens_wb(plan.output_reserve),
+            fmt_tokens_wb(plan.margin_tokens)
+        ),
+        false,
+    ));
+    v.push((
+        format!(
+            "历史预算 {} · 已装 {}（对话 {} / 附件 {}）",
+            fmt_tokens_wb(plan.budget_for_history),
+            fmt_tokens_wb(plan.history_tokens),
+            fmt_tokens_wb(plan.conversation_tokens),
+            fmt_tokens_wb(plan.attachment_tokens)
+        ),
+        false,
+    ));
+    if let Some(note) = plan.summary_boundary_note() {
+        v.push((note, true));
+    }
+    if !plan.pinned_rounds.is_empty() {
+        let nums: Vec<String> = plan.pinned_rounds.iter().map(|n| n.to_string()).collect();
+        v.push((format!("已固定保留：第{}轮", nums.join("、")), false));
+    }
+    if let Some(c) = &plan.conflict {
+        v.push((format!("⚠ {c}"), true));
+    }
+    v
+}
+
+struct PlanRound {
+    num: usize,
+    items: Vec<(String, String)>,
+    tokens: u64,
+    attach_tokens: u64,
+    pinned: bool,
+    tool: bool,
+    has_user: bool,
+}
+
+/// 请求构造和界面预估共用的上下文清单：
+/// - 有效上限 = 控制器配置档位与服务端 health 上报 context 的最小值；
+/// - 先扣系统提示、工具定义（当前为 0）、输出预留和估算余量；
+/// - 必留当前问题、固定约束（pinned）所在轮、含工具调用的完整轮；
+/// - 其余完整轮次从近到远加入，放不下的整轮省略并如实记录范围；
+/// - 推理草稿不发送，错误/未完成/空占位不进历史且不占轮次。
+fn plan_context(
+    msgs: &[ChatMsg],
+    draft: Option<(&str, &[Attach])>,
+    system: &str,
+    limit: u64,
+    output_reserve: u64,
+) -> CtxPlan {
+    let limit = limit.max(1);
+    let system_text = if system.trim().is_empty() {
+        GUI_DEFAULT_ANSWER_LANGUAGE
+    } else {
+        system
+    };
+    let system_tokens = estimate_tokens(system_text) + CTX_MSG_OVERHEAD;
+    let tool_tokens = CTX_TOOL_DEFS_EST;
+    let margin_tokens = ((limit * CTX_MARGIN_PERCENT) / 100).max(16);
+    let fixed = system_tokens
+        .saturating_add(tool_tokens)
+        .saturating_add(output_reserve)
+        .saturating_add(margin_tokens);
+    let budget_for_history = limit.saturating_sub(fixed);
+
+    let mut rounds: Vec<PlanRound> = Vec::new();
+    let mut round_seq = 0usize;
+    let add_user_item = |r: &mut PlanRound, text: &str, attach: &[Attach]| {
+        let content = user_content_with(text, attach);
+        let att_tokens: u64 = attach.iter().map(|a| estimate_tokens(&a.content)).sum();
+        let content_tokens = estimate_tokens(&content);
+        let item_tokens = CTX_MSG_OVERHEAD + content_tokens;
+        r.items.push(("user".into(), content));
+        r.tokens = r.tokens.saturating_add(item_tokens);
+        // 附件标签/分隔也属于附件占用的一部分；估算里归到附件，其余算对话
+        let att_total = att_tokens.saturating_add(if attach.is_empty() { 0 } else { attach.len() as u64 * 3 });
+        r.attach_tokens = r.attach_tokens.saturating_add(att_total.min(item_tokens));
+        r.has_user = true;
+    };
+    for m in msgs {
+        if m.is_user {
+            // 空占位不占轮次（P2-01）
+            if m.text.trim().is_empty() && m.attach.is_empty() {
+                continue;
+            }
+            round_seq += 1;
+            let mut r = PlanRound {
+                num: round_seq,
+                items: Vec::new(),
+                tokens: 0,
+                attach_tokens: 0,
+                pinned: m.pinned,
+                tool: false,
+                has_user: true,
+            };
+            add_user_item(&mut r, &m.text, &m.attach);
+            rounds.push(r);
+        } else {
+            if rounds.is_empty() {
+                round_seq += 1;
+                rounds.push(PlanRound {
+                    num: round_seq,
+                    items: Vec::new(),
+                    tokens: 0,
+                    attach_tokens: 0,
+                    pinned: false,
+                    tool: false,
+                    has_user: false,
+                });
+            }
+            let r = rounds.last_mut().unwrap();
+            if m.pinned {
+                r.pinned = true;
+            }
+            let is_tool = m.stats.as_ref().map(|s| s.end == TurnEnd::ToolCall).unwrap_or(false);
+            if is_tool {
+                r.tool = true;
+            }
+            if m.text.is_empty() || m.error {
+                continue;
+            }
+            if let Some(st) = m.stats.as_ref() {
+                if !st.end.history_ok() {
+                    continue;
+                }
+            }
+            let clean = strip_repetition_tail(&m.text);
+            if clean.trim().is_empty() {
+                continue;
+            }
+            let item_tokens = CTX_MSG_OVERHEAD + estimate_tokens(&clean);
+            r.items.push(("assistant".into(), clean));
+            r.tokens = r.tokens.saturating_add(item_tokens);
+        }
+    }
+    if let Some((text, attach)) = draft {
+        if !text.trim().is_empty() || !attach.is_empty() {
+            round_seq += 1;
+            let mut r = PlanRound {
+                num: round_seq,
+                items: Vec::new(),
+                tokens: 0,
+                attach_tokens: 0,
+                pinned: false,
+                tool: false,
+                has_user: true,
+            };
+            let t = if text.trim().is_empty() { "（见附件）" } else { text.trim() };
+            add_user_item(&mut r, t, attach);
+            rounds.push(r);
+        }
+    }
+    let rounds: Vec<PlanRound> = rounds.into_iter().filter(|r| !r.items.is_empty()).collect();
+    let current_idx = rounds.iter().rposition(|r| r.has_user);
+    let mandatory: Vec<bool> = rounds
+        .iter()
+        .enumerate()
+        .map(|(i, r)| Some(i) == current_idx || r.pinned || r.tool)
+        .collect();
+    let mandatory_tokens: u64 = rounds
+        .iter()
+        .zip(&mandatory)
+        .filter(|(_, m)| **m)
+        .map(|(r, _)| r.tokens)
+        .sum();
+    let mut selected = vec![false; rounds.len()];
+    let mut conflict = None;
+    if mandatory_tokens > budget_for_history {
+        conflict = Some(format!(
+            "固定约束、当前问题与必要附件约 {} tokens，超出本轮可用预算 {} tokens（有效上限 {}，已扣系统 {}、输出预留 {}、估算余量 {}）。请精简附件、取消固定或开启新会话。",
+            mandatory_tokens, budget_for_history, limit, system_tokens, output_reserve, margin_tokens
+        ));
+        for (i, m) in mandatory.iter().enumerate() {
+            selected[i] = *m;
+        }
+    } else {
+        let mut remaining = budget_for_history - mandatory_tokens;
+        for (i, m) in mandatory.iter().enumerate() {
+            selected[i] = *m;
+        }
+        let mut stopped = false;
+        for i in (0..rounds.len()).rev() {
+            if mandatory[i] {
+                continue;
+            }
+            if !stopped && rounds[i].tokens <= remaining {
+                selected[i] = true;
+                remaining -= rounds[i].tokens;
+            } else {
+                stopped = true;
+            }
+        }
+    }
+    let mut history = Vec::new();
+    let mut history_tokens = 0u64;
+    let mut attachment_tokens = 0u64;
+    let mut pinned_rounds = Vec::new();
+    let mut omitted_nums: Vec<usize> = Vec::new();
+    for (i, r) in rounds.iter().enumerate() {
+        if selected[i] {
+            history.extend(r.items.iter().cloned());
+            history_tokens = history_tokens.saturating_add(r.tokens);
+            attachment_tokens = attachment_tokens.saturating_add(r.attach_tokens);
+            if r.pinned {
+                pinned_rounds.push(r.num);
+            }
+        } else {
+            omitted_nums.push(r.num);
+        }
+    }
+    let mut omitted: Vec<(usize, usize)> = Vec::new();
+    for n in &omitted_nums {
+        if let Some(last) = omitted.last_mut() {
+            if *n == last.1 + 1 {
+                last.1 = *n;
+                continue;
+            }
+        }
+        omitted.push((*n, *n));
+    }
+    let last_actual = msgs
+        .iter()
+        .rev()
+        .filter(|m| !m.is_user)
+        .filter_map(|m| m.stats.as_ref())
+        .find(|s| s.usage_reported || s.prompt_tokens > 0 || s.completion_tokens > 0)
+        .map(|s| CtxLastActual {
+            prompt_tokens: s.prompt_tokens as u64,
+            completion_tokens: s.completion_tokens as u64,
+            total_ms: s.total_ms,
+            usage_reported: s.usage_reported,
+        });
+    let estimated_send_total = system_tokens
+        .saturating_add(tool_tokens)
+        .saturating_add(history_tokens);
+    CtxPlan {
+        history,
+        effective_limit: limit,
+        system_tokens,
+        tool_tokens,
+        output_reserve,
+        margin_tokens,
+        budget_for_history,
+        history_tokens,
+        attachment_tokens,
+        conversation_tokens: history_tokens.saturating_sub(attachment_tokens),
+        estimated_send_total,
+        last_actual,
+        omitted_rounds: omitted_nums.len(),
+        omitted,
+        over_budget: conflict.is_some(),
+        conflict,
+        pinned_rounds,
+    }
 }
 
 /// 把 unix 秒格式化为本地时间（UTC+8）"MM-DD HH:MM"
@@ -968,10 +1682,10 @@ fn fmt_ts(secs: u64) -> String {
 
 /// 调起系统文件选择框（可多选）并返回选中的路径；images=true 时只选图片
 fn pick_files(images: bool) -> Vec<PathBuf> {
-    let script = std::path::Path::new(r"examples/qwen4-deploy/pick-files.ps1");
-    if !script.exists() {
-        return Vec::new();
-    }
+    let script = match pick_script("pick-files.ps1") {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
     let mut cmd = std::process::Command::new(["power", "shell"].concat());
     cmd.args([
         "-NoProfile",
@@ -1292,9 +2006,10 @@ fn json_escape(s: &str) -> String {
     o
 }
 
-fn json_string_field(s: &str, key: &str) -> Option<String> {
+/// 从 from 开始找 `"key":"..."`，返回解码后的字符串值和它结束的位置（之后可以接着找下一处）
+fn json_string_from(s: &str, key: &str, from: usize) -> Option<(String, usize)> {
     let pat = format!("\"{}\"", key);
-    let mut from = 0;
+    let mut from = from;
     while let Some(pos) = s[from..].find(&pat) {
         let idx = from + pos + pat.len();
         let rest = s[idx..].trim_start();
@@ -1305,7 +2020,7 @@ fn json_string_field(s: &str, key: &str) -> Option<String> {
                 let mut chars = stripped.chars();
                 while let Some(c) = chars.next() {
                     match c {
-                        '"' => return Some(out),
+                        '"' => return Some((out, s.len() - chars.as_str().len())),
                         '\\' => match chars.next() {
                             Some('n') => out.push('\n'),
                             Some('t') => out.push('\t'),
@@ -1327,12 +2042,62 @@ fn json_string_field(s: &str, key: &str) -> Option<String> {
                         c => out.push(c),
                     }
                 }
-                return Some(out);
+                return Some((out, s.len()));
             }
         }
         from = idx;
     }
     None
+}
+
+fn json_string_field(s: &str, key: &str) -> Option<String> {
+    json_string_from(s, key, 0).map(|(v, _)| v)
+}
+
+/// 从 from 开始找 `"key":<数字>`，返回数字、这个键开始的位置、数字结束的位置
+fn json_num_from(s: &str, key: &str, from: usize) -> Option<(usize, usize, usize)> {
+    let pat = format!("\"{key}\"");
+    let mut from = from;
+    while let Some(p) = s[from..].find(&pat) {
+        let start = from + p;
+        let idx = start + pat.len();
+        let rest = s[idx..].trim_start();
+        if let Some(after) = rest.strip_prefix(':') {
+            let after = after.trim_start();
+            let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 {
+                let n = after[..digits].parse().ok()?;
+                return Some((n, start, s.len() - after.len() + digits));
+            }
+        }
+        from = idx;
+    }
+    None
+}
+
+/// 一帧里的工具调用增量：每个元素是 (index, id, name, 这一段 arguments)。参数可能分多帧拼起来。
+#[allow(clippy::type_complexity)]
+fn parse_tool_deltas(data: &str) -> Vec<(usize, Option<String>, Option<String>, Option<String>)> {
+    let mut out = Vec::new();
+    // 只看 tool_calls 数组这一段（到同一项的 finish_reason 为止）：choices[0] 自己也有一个 "index"
+    let Some(begin) = data.find("\"tool_calls\"") else { return out };
+    let end = data[begin..].find("\"finish_reason\"").map(|p| begin + p).unwrap_or(data.len());
+    let region = &data[..end];
+    let mut pos = begin;
+    while let Some((n, start, after)) = json_num_from(region, "index", pos) {
+        // 这一段到下一个 "index" 之前为止
+        let next = json_num_from(region, "index", after).map(|(_, _, e)| e).unwrap_or(region.len());
+        let piece = &region[start..next];
+        let id = json_string_from(piece, "id", 0).map(|(v, _)| v);
+        let name = json_string_from(piece, "name", 0).map(|(v, _)| v);
+        let args = json_string_from(piece, "arguments", 0).map(|(v, _)| v);
+        out.push((n, id, name, args));
+        if next >= region.len() {
+            break;
+        }
+        pos = next;
+    }
+    out
 }
 
 // Presentation preference for desktop chat, not an output filter or a server-wide rule.
@@ -1391,10 +2156,34 @@ fn build_chat_body(
     )
 }
 
-fn read_some(stream: &mut TcpStream, buf: &mut [u8], cancel: &AtomicBool) -> Result<usize, String> {
+/// 多久没有新内容算「无进展」。隔离候选允许用 QWEN4CTL_STALL_MS 调短（测试用）。
+fn stall_limit() -> Duration {
+    if crate::isolated_enabled() {
+        if let Ok(v) = std::env::var("QWEN4CTL_STALL_MS") {
+            if let Ok(ms) = v.parse::<u64>() {
+                return Duration::from_millis(ms.max(200));
+            }
+        }
+    }
+    Duration::from_secs(180)
+}
+
+fn read_some(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+    last_progress: &Cell<Instant>,
+    limit: Duration,
+    stalled: &Cell<bool>,
+) -> Result<usize, String> {
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("__cancelled__".into());
+        }
+        // 超过 limit 没有新内容：不再等下去（连接随后关闭，服务端会停止生成）
+        if last_progress.get().elapsed() > limit {
+            stalled.set(true);
+            return Err("__stalled__".into());
         }
         match stream.read(buf) {
             Ok(n) => return Ok(n),
@@ -1521,12 +2310,30 @@ fn stream_chat(
     cancel: Arc<AtomicBool>,
     ev_tx: &Sender<Ev>,
     ctx: &egui::Context,
+    click_at: Instant,
+    queued_ms: u64,
 ) -> Result<StreamOutcome, String> {
     let started = Instant::now();
+    // 注：所有对用户展示的耗时都由 click_at（点击发送/入队的单调时钟）起算；
+    // started 只用于流内吞吐进度参考，不再作为统计起点。
+    // 终态判定用的状态
+    let finish = RefCell::new(None::<String>);
+    let tools = RefCell::new(Vec::<(String, String, String)>::new());
+    let bad_frame = RefCell::new(None::<String>);
+    let server_error = RefCell::new(None::<String>);
+    let content_chars = Cell::new(0usize);
+    let last_progress = Cell::new(started);
+    let stall = stall_limit();
+    let stalled = Cell::new(false);
+    let first_delta_ms: Cell<Option<u64>> = Cell::new(None);
+    let first_visible_ms: Cell<Option<u64>> = Cell::new(None);
+    let first_tool_ms: Cell<Option<u64>> = Cell::new(None);
+    let cancel_ms: Cell<Option<u64>> = Cell::new(None);
+    let usage_seen = Cell::new(false);
+    let body = build_chat_body(history, effort, system, max_tokens, params);
     let addr = format!("127.0.0.1:{}", cfg.port);
     let mut stream = TcpStream::connect(&addr).map_err(|e| format!("连接本地服务失败：{e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-    let body = build_chat_body(history, effort, system, max_tokens, params);
     let req = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         cfg.port,
@@ -1535,11 +2342,12 @@ fn stream_chat(
         body
     );
     stream.write_all(req.as_bytes()).map_err(|e| format!("发送请求失败：{e}"))?;
+    let prepared_ms = Some(ms_since(click_at, Instant::now()));
 
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
     let hdr_end = loop {
-        let n = read_some(&mut stream, &mut tmp, &cancel)?;
+        let n = read_some(&mut stream, &mut tmp, &cancel, &last_progress, stall, &stalled)?;
         if n == 0 {
             return Err("服务端提前关闭了连接".into());
         }
@@ -1591,8 +2399,51 @@ fn stream_chat(
                     done.set(true);
                     continue;
                 }
+                // 服务端在流里报告错误：{"error":{...}}，后面紧跟 [DONE]
+                if data.starts_with("{\"error\"") {
+                    *server_error.borrow_mut() =
+                        Some(json_string_field(data, "message").unwrap_or_else(|| "未知错误".to_string()));
+                    continue;
+                }
+                // 不是 JSON 对象的数据行（比如以 { 开头却不是 JSON）：记下第一行，这一轮不能算正常
+                let looks_json = data.starts_with('{') && data.ends_with('}') && data.contains('"');
+                if !looks_json {
+                    if bad_frame.borrow().is_none() {
+                        *bad_frame.borrow_mut() = Some(data.chars().take(80).collect());
+                    }
+                    continue;
+                }
                 if data.contains("\"strata_reply_loop\"") {
                     server_loop.set(true);
+                }
+                // 读提示词的进度帧：没有正文，但说明服务端在动
+                if data.contains("\"prompt_progress\"") {
+                    last_progress.set(Instant::now());
+                }
+                if let Some(fr) = json_string_field(data, "finish_reason") {
+                    *finish.borrow_mut() = Some(fr);
+                }
+                if data.contains("\"tool_calls\"") {
+                    let parsed_tools = parse_tool_deltas(data);
+                    if !parsed_tools.is_empty() && first_tool_ms.get().is_none() {
+                        first_tool_ms.set(Some(ms_since(click_at, Instant::now())));
+                    }
+                    for (i, id, name, args) in parsed_tools {
+                        let list = &mut *tools.borrow_mut();
+                        while list.len() <= i {
+                            list.push((String::new(), String::new(), String::new()));
+                        }
+                        if let Some(v) = id {
+                            list[i].0 = v;
+                        }
+                        if let Some(v) = name {
+                            list[i].1 = v;
+                        }
+                        if let Some(v) = args {
+                            list[i].2.push_str(&v);
+                        }
+                    }
+                    last_progress.set(Instant::now());
                 }
                 let mut any_delta = false;
                 if let Some(rc) = json_string_field(data, "reasoning_content") {
@@ -1603,8 +2454,10 @@ fn stream_chat(
                         }
                         if first_delta.is_none() {
                             first_delta = Some(Instant::now());
+                            first_delta_ms.set(Some(ms_since(click_at, Instant::now())));
                         }
                         any_delta = true;
+                        last_progress.set(Instant::now());
                         let _ = ev_tx.send(Ev::ChatDelta(seq, rc, true));
                     }
                 }
@@ -1616,8 +2469,15 @@ fn stream_chat(
                         }
                         if first_delta.is_none() {
                             first_delta = Some(Instant::now());
+                            first_delta_ms.set(Some(ms_since(click_at, Instant::now())));
                         }
                         any_delta = true;
+                        last_progress.set(Instant::now());
+                        let visible = c.chars().filter(|ch| !ch.is_whitespace()).count();
+                        if visible > 0 && first_visible_ms.get().is_none() {
+                            first_visible_ms.set(Some(ms_since(click_at, Instant::now())));
+                        }
+                        content_chars.set(content_chars.get() + visible);
                         let _ = ev_tx.send(Ev::ChatDelta(seq, c, false));
                     }
                 }
@@ -1639,9 +2499,11 @@ fn stream_chat(
                 if data.contains("\"usage\"") {
                     if let Some(v) = json_num_field(data, "prompt_tokens") {
                         usage_prompt = v;
+                        usage_seen.set(true);
                     }
                     if let Some(v) = json_num_field(data, "completion_tokens") {
                         usage_completion = v;
+                        usage_seen.set(true);
                     }
                 }
             }
@@ -1658,11 +2520,12 @@ fn stream_chat(
                 if let Some(p) = rest.windows(2).position(|w| w == b"\r\n") {
                     break Some(p);
                 }
-                match read_some(&mut stream, &mut tmp, &cancel) {
+                match read_some(&mut stream, &mut tmp, &cancel, &last_progress, stall, &stalled) {
                     Ok(0) => break None,
                     Ok(n) => rest.extend_from_slice(&tmp[..n]),
                     Err(e) if e == "__cancelled__" => {
                         cancelled = true;
+                        cancel_ms.set(Some(ms_since(click_at, Instant::now())));
                         break None;
                     }
                     Err(_) => break None,
@@ -1679,11 +2542,12 @@ fn stream_chat(
                 break;
             }
             while rest.len() < size + 2 {
-                match read_some(&mut stream, &mut tmp, &cancel) {
+                match read_some(&mut stream, &mut tmp, &cancel, &last_progress, stall, &stalled) {
                     Ok(0) => break,
                     Ok(n) => rest.extend_from_slice(&tmp[..n]),
                     Err(e) if e == "__cancelled__" => {
                         cancelled = true;
+                        cancel_ms.set(Some(ms_since(click_at, Instant::now())));
                         break;
                     }
                     Err(_) => break,
@@ -1710,11 +2574,12 @@ fn stream_chat(
         let first = rest.clone();
         feed(&first, &mut line_buf);
         while !done.get() && !loop_hit.get() {
-            match read_some(&mut stream, &mut tmp, &cancel) {
+            match read_some(&mut stream, &mut tmp, &cancel, &last_progress, stall, &stalled) {
                 Ok(0) => break,
                 Ok(n) => feed(&tmp[..n], &mut line_buf),
                 Err(e) if e == "__cancelled__" => {
                     cancelled = true;
+                    cancel_ms.set(Some(ms_since(click_at, Instant::now())));
                     break;
                 }
                 Err(_) => break,
@@ -1725,13 +2590,11 @@ fn stream_chat(
         }
     }
     drop(stream);
-    let total_ms = started.elapsed().as_millis() as u64;
-    let ttft_ms = first_delta
-        .map(|t| t.duration_since(started).as_millis() as u64)
-        .unwrap_or(total_ms);
-    if usage_completion == 0 {
-        usage_completion = tok_count;
-    }
+    let end_ms = Some(ms_since(click_at, Instant::now()));
+    let total_ms = end_ms.unwrap_or_default();
+    // 旧字段 ttft_ms 保留为「首个片段」延迟；没有片段时为 0，真实是否发生看 first_delta_ms/first_visible_ms（None 不显示）
+    let ttft_ms = first_delta_ms.get().unwrap_or(0);
+    // 重要：流片段数不等于 token；服务端没给 usage 就保持 0 并标记 usage_reported=false
     let looped = !cancelled
         && (loop_hit.get()
             || server_loop.get()
@@ -1740,12 +2603,58 @@ fn stream_chat(
     if looped {
         return Ok(StreamOutcome::Loop);
     }
+    // 工具调用：控制台不执行工具，把模型提出的调用原样显示出来
+    if !cancelled && !tools.borrow().is_empty() {
+        let mut shown = String::new();
+        for (id, name, args) in tools.borrow().iter() {
+            shown.push_str(&format!("〔工具调用 {id}〕{name}({args})\n"));
+        }
+        let _ = ev_tx.send(Ev::ChatDelta(seq, shown.trim_end().to_string(), false));
+    }
+    // 终态：按严重程度取第一个成立的原因
+    let mut end = if cancelled { TurnEnd::Cancelled } else { TurnEnd::Completed };
+    let mut note = String::new();
+    if stalled.get() {
+        end = TurnEnd::TimedOut;
+        note = format!("连续 {} 秒没有新内容", stall.as_secs());
+    } else if let Some(e) = server_error.borrow_mut().take() {
+        end = TurnEnd::ServerError;
+        note = e;
+    } else if let Some(b) = bad_frame.borrow_mut().take() {
+        end = TurnEnd::ParseError;
+        note = b;
+    } else if !cancelled {
+        if !tools.borrow().is_empty() {
+            end = TurnEnd::ToolCall;
+        } else if finish.borrow().as_deref() == Some("length") {
+            end = TurnEnd::Truncated;
+        } else if finish.borrow().is_none() {
+            // 没有收到 finish_reason：连接在服务端说明结果之前就断了
+            end = TurnEnd::Broken;
+            note = if done.get() {
+                "没有收到结束状态".to_string()
+            } else {
+                "连接在结束标记之前断开".to_string()
+            };
+        }
+    }
+    let _ = content_chars;
     Ok(StreamOutcome::Done(ChatStats {
         ttft_ms,
         total_ms,
         prompt_tokens: usage_prompt,
         completion_tokens: usage_completion,
         cancelled,
+        end,
+        note,
+        queued_ms: Some(queued_ms),
+        prepared_ms,
+        first_delta_ms: first_delta_ms.get(),
+        first_visible_ms: first_visible_ms.get(),
+        first_tool_ms: first_tool_ms.get(),
+        end_ms,
+        cancel_ms: cancel_ms.get(),
+        usage_reported: usage_seen.get(),
     }))
 }
 
@@ -1881,6 +2790,15 @@ fn handle_auto_result(
             guard.reset_samples();
             let _ = ev_tx.send(Ev::Toast("已取消自动降档（手动操作优先）".into(), false));
         }
+        RecoveryOutcome::PreflightRefused(why) => {
+            // 什么都没动；停止自动降档，等人来看
+            guard.halt();
+            let _ = ev_tx.send(Ev::Alert(
+                "自动降档停止".into(),
+                format!("{}：前置检查未通过，未做任何变更。{}", res.what, why),
+            ));
+            let _ = ev_tx.send(Ev::Toast("自动降档已停止：前置检查未通过，请人工检查服务".into(), true));
+        }
     }
     let _ = ev_tx.send(Ev::Busy(false));
     ctx.request_repaint();
@@ -2007,7 +2925,7 @@ fn spawn_worker(ctx: egui::Context, cfg: Config, dashboard_visible: Arc<AtomicBo
         let _ = ev_tx.send(Ev::Settings(settings_of(&cfg)));
         send_logs(&log_state, &ev_tx);
 
-        loop {
+        'worker: loop {
             if let Ok(res) = auto_rx.try_recv() {
                 auto_running = false;
                 auto_cancel = None;
@@ -2068,53 +2986,53 @@ fn spawn_worker(ctx: egui::Context, cfg: Config, dashboard_visible: Arc<AtomicBo
                         let _ = ev_tx.send(Ev::Toast("正在启动服务…".into(), false));
                         let _ = ev_tx.send(Ev::Busy(true));
                         ctx.request_repaint();
-                        let started = cmd_start(&cfg, None, None, true);
-                        let ok = started && matches!(health(&cfg), Health::Up { .. });
-                        let _ = ev_tx.send(Ev::Toast(
-                            if ok { "服务已启动".into() } else { "启动失败，请查看日志".into() },
-                            !ok,
-                        ));
-                        let _ = ev_tx.send(Ev::Busy(false));
+                        let r = if service_allowed(&cfg) {
+                            let mut io = real_io(&cfg, None);
+                            crate::preflight::run(&intent_of(&cfg, crate::preflight::Action::Start, None, None), &values_of(&cfg), &cfg.start_script, &mut io)
+                        } else {
+                            let _ = ev_tx.send(Ev::Toast("隔离候选不管理服务，已拒绝启动".into(), true));
+                            force = true;
+                            continue 'worker;
+                        };
+                        let _ = ev_tx.send(Ev::Toast(r.summary(), !r.ok));
                         force = true;
                     }
                     Cmd::Stop => {
                         let _ = ev_tx.send(Ev::Toast("正在停止服务…".into(), false));
                         let _ = ev_tx.send(Ev::Busy(true));
                         ctx.request_repaint();
-                        let stopped = cmd_stop(&cfg, true);
+                        let r = if service_allowed(&cfg) {
+                            let mut io = real_io(&cfg, None);
+                            crate::preflight::run(&intent_of(&cfg, crate::preflight::Action::Stop, None, None), &values_of(&cfg), &cfg.start_script, &mut io)
+                        } else {
+                            let _ = ev_tx.send(Ev::Toast("隔离候选不管理服务，已拒绝停止".into(), true));
+                            force = true;
+                            continue 'worker;
+                        };
                         guard.reset_samples();
-                        let _ = ev_tx.send(Ev::Toast(
-                            if stopped { "服务已停止".into() } else { "停止失败，请查看日志".into() },
-                            !stopped,
-                        ));
-                        let _ = ev_tx.send(Ev::Busy(false));
+                        let _ = ev_tx.send(Ev::Toast(r.summary(), !r.ok));
                         force = true;
                     }
                     Cmd::Restart => {
                         let _ = ev_tx.send(Ev::Toast("正在重启服务…".into(), false));
                         let _ = ev_tx.send(Ev::Busy(true));
                         ctx.request_repaint();
-                        let stopped = cmd_stop(&cfg, true);
-                        let started = if stopped {
-                            cmd_start(&cfg, None, None, true)
+                        let r = if service_allowed(&cfg) {
+                            let mut io = real_io(&cfg, None);
+                            crate::preflight::run(&intent_of(&cfg, crate::preflight::Action::Restart, None, None), &values_of(&cfg), &cfg.start_script, &mut io)
                         } else {
-                            false
+                            let _ = ev_tx.send(Ev::Toast("隔离候选不管理服务，已拒绝重启".into(), true));
+                            force = true;
+                            continue 'worker;
                         };
-                        let ok = started && matches!(health(&cfg), Health::Up { .. });
-                        let _ = ev_tx.send(Ev::Toast(
-                            if ok {
-                                "服务已重启".into()
-                            } else if !stopped {
-                                "旧服务未停止，已拒绝启动第二个实例".into()
-                            } else {
-                                "重启失败，请查看日志".into()
-                            },
-                            !ok,
-                        ));
-                        let _ = ev_tx.send(Ev::Busy(false));
+                        guard.reset_samples();
+                        let _ = ev_tx.send(Ev::Toast(r.summary(), !r.ok));
                         force = true;
                     }
                     Cmd::SetAutostart(install) => {
+                        if crate::isolated_enabled() {
+                            let _ = ev_tx.send(Ev::Toast("隔离候选不管理开机自启".into(), true));
+                        } else {
                         let _ = ev_tx.send(Ev::Busy(true));
                         let ok = autostart_set(install);
                         invalidate_autostart_cache();
@@ -2128,49 +3046,60 @@ fn spawn_worker(ctx: egui::Context, cfg: Config, dashboard_visible: Arc<AtomicBo
                         ));
                         let _ = ev_tx.send(Ev::Busy(false));
                         force = true;
+                        }
                     }
                     Cmd::SaveSettings { effort, context, mode, idle } => {
-                        let _ = ev_tx.send(Ev::Toast("正在保存设置并重启服务…".into(), false));
                         let _ = ev_tx.send(Ev::Busy(true));
                         ctx.request_repaint();
                         let old_cfg = cfg.clone();
-                        cfg.effort = effort.clone();
-                        cfg.context = context.clone();
-                        cfg.mode = mode.clone();
-                        cfg.idle_unload_s = idle;
-                        let saved = save_conf(&cfg).is_ok();
-                        if !saved {
-                            cfg = old_cfg;
-                            let _ = ev_tx.send(Ev::Toast("配置文件写入失败，旧服务未停止".into(), true));
-                            let _ = ev_tx.send(Ev::Settings(settings_of(&cfg)));
-                            let _ = ev_tx.send(Ev::Busy(false));
-                            force = true;
+                        let mut new_cfg = cfg.clone();
+                        new_cfg.effort = effort.clone();
+                        new_cfg.context = context.clone();
+                        new_cfg.mode = mode.clone();
+                        new_cfg.idle_unload_s = idle;
+                        let wanted = values_of(&new_cfg);
+                        // 1. 先校验：不支持的值在这里拒绝，零写入、零停止
+                        let script = crate::preflight::script_fact(&cfg.start_script);
+                        let errs = crate::preflight::value_errors(&script, &new_cfg.context, &new_cfg.mode);
+                        let (applied, msg, err) = if !errs.is_empty() {
+                            (false, errs.iter().map(|e| e.explain()).collect::<Vec<_>>().join("；"), true)
+                        } else if !service_allowed(&old_cfg) {
+                            // 隔离候选只写自己的配置，不碰服务端，也不重启任何服务
+                            let saved = save_conf(&new_cfg).is_ok();
+                            let msg = if saved {
+                                format!("设置已写入隔离配置（不重启服务）：{}", changes_text(&wanted.changes_vs(&values_of(&old_cfg))))
+                            } else {
+                                "配置文件写入失败".to_string()
+                            };
+                            (saved, msg, !saved)
                         } else {
-                            let eff_ok = set_default_effort(&cfg, &effort);
-                            let stopped = cmd_stop(&cfg, true);
-                            let started = if stopped {
-                                cmd_start(&cfg, None, None, true)
-                            } else {
-                                false
-                            };
-                            let up = started && matches!(health(&cfg), Health::Up { .. });
-                            let msg = if eff_ok && up {
-                                "设置已保存，服务已重启生效".to_string()
-                            } else if !eff_ok {
-                                "思考档写入失败（其余已保存）".to_string()
-                            } else if !stopped {
-                                "旧服务未停止，已拒绝启动第二个实例".to_string()
-                            } else {
-                                "设置已保存，但服务重启失败".to_string()
-                            };
-                            let err = !(eff_ok && up);
-                            let _ = ev_tx.send(Ev::Toast(msg, err));
-                            let _ = ev_tx.send(Ev::Settings(settings_of(&cfg)));
-                            let _ = ev_tx.send(Ev::Busy(false));
-                            force = true;
-                        }
+                            // 2. 列变化 → 留回退备份 → 写配置 → 预检并停止 → 按计划启动；失败最多回滚一次
+                            let mut io = real_io(&new_cfg, None);
+                            let eff_cfg = new_cfg.clone();
+                            let mut inner = io.save_conf;
+                            io.save_conf = Box::new(move |i: &crate::preflight::Intent| {
+                                let ok = inner(i);
+                                if ok {
+                                    // 服务端的默认思考档跟着配置走（非致命）
+                                    set_default_effort(&eff_cfg, &eff_cfg.effort);
+                                }
+                                ok
+                            });
+                            let r = crate::preflight::run(
+                                &intent_of(&new_cfg, crate::preflight::Action::SaveAndRestart, None, None),
+                                &values_of(&old_cfg),
+                                &old_cfg.start_script,
+                                &mut io,
+                            );
+                            (r.final_values.as_ref() == Some(&wanted), r.summary(), !r.ok)
+                        };
+                        cfg = if applied { new_cfg } else { old_cfg };
+                        let _ = ev_tx.send(Ev::Toast(msg, err));
+                        let _ = ev_tx.send(Ev::Settings(settings_of(&cfg)));
+                        let _ = ev_tx.send(Ev::Busy(false));
+                        force = true;
                     }
-                    Cmd::Chat { seq, history, effort, system, max_tokens, params } => {
+                    Cmd::Chat { seq, history, effort, system, max_tokens, params, click_at } => {
                         if auto_running {
                             let _ = ev_tx.send(Ev::ChatError(
                                 seq,
@@ -2190,8 +3119,10 @@ fn spawn_worker(ctx: egui::Context, cfg: Config, dashboard_visible: Arc<AtomicBo
                             let fin = inflight.clone();
                             let cancels = active_cancels.clone();
                             let flag_thread = flag.clone();
+                            // 出队时刻：从点击发送到工作线程真正开始处理这段等待单独记账
+                            let queued_ms = ms_since(click_at, Instant::now());
                             thread::spawn(move || {
-                                match stream_chat(&c, &history, &effort, &system, max_tokens, &params, seq, flag_thread, &ev, &cx) {
+                                match stream_chat(&c, &history, &effort, &system, max_tokens, &params, seq, flag_thread, &ev, &cx, click_at, queued_ms) {
                                     Ok(StreamOutcome::Done(stats)) => {
                                         let _ = ev.send(Ev::ChatDone(seq, stats));
                                     }
@@ -2286,7 +3217,8 @@ fn spawn_worker(ctx: egui::Context, cfg: Config, dashboard_visible: Arc<AtomicBo
                 }
                 let up_now = prev_status.as_ref().map(|s| s.service_up).unwrap_or(false);
                 let loaded_now = prev_status.as_ref().map(|s| s.model_loaded).unwrap_or(false);
-                if up_now && loaded_now && !auto_running {
+                // 自动降档会停启服务：隔离候选永远不触发
+                if up_now && loaded_now && !auto_running && !crate::isolated_enabled() {
                     let now_ms = worker_start.elapsed().as_millis() as u64;
                     let run_state = current_run_state(&cfg);
                     let decision = guard.observe(
@@ -2358,6 +3290,25 @@ fn spawn_worker(ctx: egui::Context, cfg: Config, dashboard_visible: Arc<AtomicBo
                             let stop_cfg = old_cfg.clone();
                             let auto_tx_thread = auto_tx.clone();
                             auto_join = Some(thread::spawn(move || {
+                                // 恢复流程也先过同一套前置检查：端口上是别的程序、入口代码不一致时不做任何变更
+                                let gate = {
+                                    let facts = collect_facts(&old_cfg);
+                                    crate::preflight::preflight(
+                                        &facts,
+                                        &intent_of(&new_cfg, crate::preflight::Action::SaveAndRestart, None, None),
+                                        &values_of(&old_cfg),
+                                        &old_cfg.start_script,
+                                    )
+                                };
+                                if let Err(errs) = gate {
+                                    let why = errs.iter().map(|e| e.explain()).collect::<Vec<_>>().join("；");
+                                    let _ = auto_tx_thread.send(AutoResult {
+                                        outcome: RecoveryOutcome::PreflightRefused(why),
+                                        what: what2,
+                                        new_cfg,
+                                    });
+                                    return;
+                                }
                                 let rollback_monitor = crate::monitor::Monitor::new();
                                 let mut io = RecoveryIo {
                                     wait_inflight: Box::new(move || {
@@ -2452,14 +3403,35 @@ pub struct GuiApp {
     chat_effort: String,
     chat_max_tokens: u32,
     chat_busy: bool,
+    /// 排队条目出队/等图片识别时保留的点击时刻
+    send_click_at: Option<Instant>,
     /// 输入框「联网搜索」开关
     web_search: bool,
     /// 发送前联网搜索进行中（此时 chat_busy 也为 true）
     web_pending: bool,
     /// 输入框可拖动高度（像素）
     composer_edit_h: f32,
+    /// 界面偏好（qwen4ctl.ui.json）：是否已读过、上次保存的值
+    ui_prefs_ready: bool,
+    ui_prefs_saved: (bool, u32),
+    /// 非隔离模式点「保存并重启」后先列变化，等用户确认
+    confirm_save: bool,
     /// 生成中插话排队：当前回答完成后自动发送下一条
     pending_prompts: Vec<String>,
+    /// 停止或异常结束之后队列暂停：保留但不自动发送，等用户点「继续」
+    queue_paused: bool,
+    /// 排队条目入队那一刻的附件、图片与发送选项（与 pending_prompts 一一对应）
+    pending_meta: Vec<QueuedMeta>,
+    /// 各会话没发出去的草稿与队列（按会话 id）
+    drafts: HashMap<u64, ConvDraft>,
+    /// 图片卡片的下一个编号
+    shot_seq: u64,
+    /// 正在等图片识别完成再发送（记下开始等待的时刻）
+    waiting_ocr: Option<Instant>,
+    /// 用户点了「跳过识别」：下一次发送不等
+    skip_ocr_once: bool,
+    /// 发送被推迟时先存起来的草稿（请求发出后放回输入框）
+    deferred_draft: Option<QueuedDraft>,
     /// 会话右键菜单（会话 id, 弹出位置）
     conv_menu: Option<(u64, egui::Pos2)>,
     /// 消息右键菜单（消息下标, 弹出位置）
@@ -2494,7 +3466,9 @@ pub struct GuiApp {
     effort_menu_pos: Option<egui::Pos2>,
     effort_menu_open_at: Instant,
     shot_job: Option<ShotJob>,
-    ocr_results: Arc<Mutex<Vec<(String, String)>>>,
+    ocr_results: Arc<Mutex<Vec<(u64, OcrOutcome)>>>,
+    /// 识别函数（默认 Windows 本机 OCR；测试可替换成可控的假识别）
+    ocr_fn: Option<Arc<dyn Fn(&Path) -> OcrOutcome + Send + Sync>>,
     ws_files: Vec<String>,
     /// ws_files 的预计算小写副本，@ 提及过滤时避免每帧对每个文件重复 to_lowercase
     ws_files_lc: Vec<String>,
@@ -2531,6 +3505,37 @@ pub struct GuiApp {
     conv_scroll_y: f32,
     /// 当前是否在控制台页（通知后台线程是否轮询日志）
     dashboard_visible: Arc<AtomicBool>,
+    // Agent（OpenCode ACP）运行期状态；普通聊天不使用
+    agent_mode: AgentMode,
+    agent_session_id: String,
+    agent_backend: String,
+    agent_model: String,
+    agent_permission: String,
+    agent_status: String,
+    agent_project: String,
+    agent_project_input: String,
+    agent_init_note: String,
+    agent_home_root: PathBuf,
+    agent_handle: Option<AgentHandle>,
+    agent_ready: bool,
+    agent_starting: bool,
+    agent_busy: bool,
+    agent_run_id: u64,
+    agent_pending_prompt: Option<(u64, String)>,
+    agent_pending_perm: Option<AgentPendingPerm>,
+    agent_perm_deadline: Option<Instant>,
+    agent_perm_timeout: Duration,
+    agent_writes: Vec<WriteProposal>,
+    agent_tools: Vec<agent::ToolView>,
+    agent_error: String,
+    agent_usage: String,
+    agent_last_stop: String,
+    agent_turn_started: Option<Instant>,
+    agent_test_confirm: bool,
+    agent_test_spec: Option<agent::TestSpec>,
+    agent_test_result: Option<agent::TestResult>,
+    agent_show_tools: bool,
+    agent_stream_reasoning: bool,
     // 自动化冒烟测试
     qa: Option<QaRun>,
 }
@@ -2572,7 +3577,7 @@ impl GuiApp {
             } else {
                 Vec::new()
             };
-            let ws = crate::install_dir().to_string_lossy().into_owned();
+            let ws = crate::default_workspace();
             write_conv(
                 &chats_dir,
                 1,
@@ -2589,25 +3594,76 @@ impl GuiApp {
         }
         let next_conv_id = convs.iter().map(|c| c.id).max().unwrap_or(0) + 1;
         let conv_id = convs.first().map(|c| c.id).unwrap_or(1);
-        let (chat_msgs, chat_title, workspace, start_effort) =
+        let (chat_msgs, chat_title, workspace, start_effort, start_agent, start_agent_project, start_agent_input) =
             if let Some(d) = read_conv(&chats_dir, conv_id) {
-                let ws = if d.workspace.is_empty() {
-                    crate::install_dir().to_string_lossy().into_owned()
+                let raw_ws = d.workspace;
+                let ws = if raw_ws.is_empty() {
+                    crate::default_workspace()
                 } else {
-                    d.workspace
+                    raw_ws.clone()
                 };
-                (d.msgs, d.title, ws, norm_effort(&d.effort))
+                let meta = d.agent;
+                let (ap, ai) = if meta.mode != AgentMode::Chat {
+                    if raw_ws.trim().is_empty() {
+                        (String::new(), String::new())
+                    } else {
+                        let valid = agent::audit_project(Path::new(&raw_ws))
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        (valid, raw_ws.clone())
+                    }
+                } else {
+                    (String::new(), String::new())
+                };
+                (d.msgs, d.title, ws, norm_effort(&d.effort), meta, ap, ai)
             } else {
                 (
                     Vec::new(),
                     "新对话".to_string(),
-                    crate::install_dir().to_string_lossy().into_owned(),
+                    crate::default_workspace(),
                     "high".to_string(),
+                    AgentMeta::default(),
+                    String::new(),
+                    String::new(),
                 )
             };
+        let agent_home_root = base_logs.join("agent-home");
+        let start_model = if start_agent.model.trim().is_empty() {
+            agent::AGENT_MODEL.to_string()
+        } else {
+            start_agent.model.clone()
+        };
+        let start_perm = if start_agent.permission.trim().is_empty() {
+            agent_ui::default_permission(start_agent.mode).to_string()
+        } else {
+            start_agent.permission.clone()
+        };
+        let start_agent_status = if start_agent.mode != AgentMode::Chat
+            && start_agent_project.is_empty()
+            && !start_agent_input.trim().is_empty()
+        {
+            "项目无效，请重新选择有效项目".to_string()
+        } else if start_agent.last_status.trim().is_empty() {
+            if start_agent.mode == AgentMode::Chat { String::new() } else { "未启动".to_string() }
+        } else {
+            start_agent.last_status.clone()
+        };
+        let start_agent_note = if start_agent.mode != AgentMode::Chat
+            && start_agent_project.is_empty()
+            && !start_agent_input.trim().is_empty()
+        {
+            "已保存的项目路径未通过校验；只读/Agent 不会回落到部署目录，请重新选择。".to_string()
+        } else {
+            String::new()
+        };
         let filtered_convs = convs.clone();
         let dashboard_visible = Arc::new(AtomicBool::new(true));
         let (tx, rx, handle) = spawn_worker(ctx, cfg, dashboard_visible.clone());
+        let perm_timeout = std::env::var("QWEN4CTL_AGENT_PERM_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|s| Duration::from_secs(s.clamp(1, 300)))
+            .unwrap_or(Duration::from_secs(90));
         let mut app = Self {
             tx,
             rx,
@@ -2635,11 +3691,22 @@ impl GuiApp {
             chat_effort: start_effort,
             chat_max_tokens: CHAT_MAX_TOKENS,
             chat_busy: false,
+            send_click_at: None,
             web_search: false,
             web_pending: false,
             composer_edit_h: 80.0,
+            ui_prefs_ready: false,
+            ui_prefs_saved: (false, 80),
+            confirm_save: false,
             pending_prompts: Vec::new(),
-            conv_menu: None,
+            queue_paused: false,
+            pending_meta: Vec::new(),
+            drafts: HashMap::new(),
+            shot_seq: 1,
+            waiting_ocr: None,
+            skip_ocr_once: false,
+            deferred_draft: None,
+    conv_menu: None,
             msg_menu: None,
             composer_menu: None,
             show_archived: false,
@@ -2667,6 +3734,7 @@ impl GuiApp {
             effort_menu_open_at: Instant::now(),
             shot_job: None,
             ocr_results: Arc::new(Mutex::new(Vec::new())),
+            ocr_fn: None,
             ws_files: Vec::new(),
             ws_files_lc: Vec::new(),
             mention_idx: 0,
@@ -2694,6 +3762,36 @@ impl GuiApp {
             conv_card_rects: Vec::new(),
             conv_scroll_y: 0.0,
             dashboard_visible,
+            agent_mode: start_agent.mode,
+            agent_session_id: start_agent.session_id.clone(),
+            agent_backend: start_agent.backend.clone(),
+            agent_model: start_model,
+            agent_permission: start_perm,
+            agent_status: start_agent_status,
+            agent_project: start_agent_project,
+            agent_project_input: start_agent_input,
+            agent_init_note: start_agent_note,
+            agent_home_root,
+            agent_handle: None,
+            agent_ready: false,
+            agent_starting: false,
+            agent_busy: false,
+            agent_run_id: 0,
+            agent_pending_prompt: None,
+            agent_pending_perm: None,
+            agent_perm_deadline: None,
+            agent_perm_timeout: perm_timeout,
+            agent_writes: Vec::new(),
+            agent_tools: Vec::new(),
+            agent_error: String::new(),
+            agent_usage: String::new(),
+            agent_last_stop: String::new(),
+            agent_turn_started: None,
+            agent_test_confirm: false,
+            agent_test_spec: None,
+            agent_test_result: None,
+            agent_show_tools: false,
+            agent_stream_reasoning: false,
             qa: None,
         };
         app.refresh_ws_files();
@@ -2709,24 +3807,46 @@ impl GuiApp {
     }
 
     fn push_request(&mut self, history: Vec<(String, String)>) {
+        // 重试/重新生成/联网回退等自动路径同样不得超预算发无效请求
+        if let Some(c) = self.budget_conflict() {
+            self.toast(&format!("无法发送：{c}"), true);
+            return;
+        }
         self.chat_loop_retried = false;
         self.push_request_with(history, ChatParams::default());
     }
 
+    fn budget_conflict(&self) -> Option<String> {
+        plan_context(
+            &self.chat_msgs,
+            None,
+            "",
+            self.effective_context_limit(),
+            self.chat_max_tokens as u64,
+        )
+        .conflict
+    }
+
     fn push_request_with(&mut self, history: Vec<(String, String)>, params: ChatParams) {
+        self.push_request_with_at(history, params, Instant::now());
+    }
+
+    fn push_request_with_at(&mut self, history: Vec<(String, String)>, params: ChatParams, click_at: Instant) {
         self.live_tps = 0.0;
         self.live_tokens = 0;
         self.chat_busy = true;
         self.chat_seq = self.chat_seq.wrapping_add(1);
         self.active_chat_seq = self.chat_seq;
         self.msg_keys.clear();
+        let req_effort = norm_effort(&self.chat_effort);
         if self.tx.send(Cmd::Chat {
             seq: self.chat_seq,
             history,
-            effort: self.chat_effort.clone(),
+            effort: req_effort,
             system: String::new(),
             max_tokens: self.chat_max_tokens,
             params,
+            click_at,
         }).is_err() {
             self.chat_busy = false;
             self.active_chat_seq = 0;
@@ -2747,19 +3867,61 @@ impl GuiApp {
         }
     }
 
-    fn send_chat(&mut self) {
+    /// 发送输入区的内容。返回 false = 这次没有发出（在等图片识别、预算冲突，或没有可发的内容）。
+    fn send_chat(&mut self) -> bool {
+        let click_at = self.send_click_at.take().unwrap_or_else(Instant::now);
         if self.chat_busy {
-            return;
+            self.send_click_at = Some(click_at);
+            return false;
         }
         let mut text = self.chat_input.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() && self.shots.is_empty() {
-            return;
+            return false;
         }
         self.take_mentions();
+        // 还有图片在识别：先等一等（用户可以点「跳过识别」立刻发送）
+        if self.shots.iter().any(|s| s.ocr_pending) && !self.skip_ocr_once {
+            self.send_click_at = Some(click_at);
+            self.waiting_ocr = Some(Instant::now());
+            self.toast("等图片文字识别完成后再发送（点「跳过识别」可以立刻发送）", false);
+            return false;
+        }
+        self.skip_ocr_once = false;
+        self.waiting_ocr = None;
         self.shots_into_attachments();
         let attach = std::mem::take(&mut self.attachments);
+        // 附加之后文件消失或被改过：发出去的是附加时读到的内容，要说清楚
+        let mut notes = Vec::new();
+        for a in &attach {
+            if let Some(src) = &a.src {
+                match std::fs::metadata(&src.path) {
+                    Err(_) => notes.push(format!("{} 已不存在，发送的是附加时的内容", a.name)),
+                    Ok(m) if m.len() != src.len || m.modified().ok() != src.mtime => {
+                        notes.push(format!("{} 在附加后被修改，发送的是附加时的内容", a.name))
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+        if !notes.is_empty() {
+            self.toast(&format!("提示：{}", notes.join("；")), true);
+        }
         if text.is_empty() {
             text = "（见附件）".to_string();
+        }
+        // P2-03：固定约束/当前问题/附件本身就超预算时不静默裁切，也不发无效请求，保留输入让用户选择
+        let preview = plan_context(
+            &self.chat_msgs,
+            Some((&text, &attach)),
+            "",
+            self.effective_context_limit(),
+            self.chat_max_tokens as u64,
+        );
+        if let Some(c) = preview.conflict {
+            self.attachments = attach;
+            self.send_click_at = Some(click_at);
+            self.toast(&format!("无法发送：{c}"), true);
+            return false;
         }
         if self.chat_title == "新对话" || self.chat_title.trim().is_empty() {
             let t: String = text.chars().take(18).collect::<String>().replace(['\n', '\r'], " ");
@@ -2773,12 +3935,13 @@ impl GuiApp {
         self.chat_msgs.push(ChatMsg::assistant());
         self.chat_input.clear();
         self.save_chat();
-        if self.web_search && !query.trim().is_empty() {
+        if self.web_search && !query.trim().is_empty() && !crate::isolated_enabled() {
             self.start_web_search(query);
         } else {
             let history = self.api_history();
-            self.push_request(history);
+            self.push_request_with_at(history, ChatParams::default(), click_at);
         }
+        true
     }
 
     fn start_web_search(&mut self, query: String) {
@@ -2825,14 +3988,200 @@ impl GuiApp {
         self.flush_queue();
     }
 
+    /// 停止当前生成（停止按钮与 Esc 是同一个入口）：队列保留并暂停，等用户点「继续发送」
+    fn stop_generation(&mut self) {
+        if !self.chat_busy {
+            return;
+        }
+        let queued = self.pending_prompts.len();
+        if queued > 0 {
+            self.queue_paused = true;
+            self.toast(&format!("已停止生成。队列里的 {queued} 条消息已保留（暂停），点「继续发送」才会发出"), false);
+        }
+        let _ = self.tx.send(Cmd::CancelChat);
+        self.cancel_web_now();
+    }
+
+    /// 一段增量：只接收当前这一轮的，别的轮次（已取消、已切换）的迟到内容丢弃
+    fn on_chat_delta(&mut self, seq: u64, text: String, reasoning: bool) {
+        if !self.chat_busy || seq != self.active_chat_seq {
+            return;
+        }
+        if let Some(last) = self.chat_msgs.last_mut() {
+            if reasoning {
+                last.reasoning.push_str(&text);
+            } else {
+                last.text.push_str(&text);
+            }
+            last.rev += 1;
+        }
+    }
+
+    fn on_chat_progress(&mut self, seq: u64, tps: f32, tokens: u32) {
+        if !self.chat_busy || seq != self.active_chat_seq {
+            return;
+        }
+        self.live_tps = tps;
+        self.live_tokens = tokens;
+    }
+
+    /// 一次对话结束（无论何种终态）。迟到的、重复的结束事件按序号丢弃。
+    fn on_chat_done(&mut self, seq: u64, stats: ChatStats) {
+        if !self.chat_busy || seq != self.active_chat_seq {
+            return;
+        }
+        self.chat_busy = false;
+        self.active_chat_seq = 0;
+        self.live_tps = 0.0;
+        if let Some(last) = self.chat_msgs.last_mut() {
+            if !last.is_user {
+                let shown = last.text.chars().any(|c| !c.is_whitespace());
+                let mut stats = stats;
+                // 服务端说正常结束、正文却只有空白：对用户来说就是空回答
+                if stats.end == TurnEnd::Completed && !shown {
+                    stats.end = TurnEnd::Empty;
+                }
+                last.stats = Some(stats);
+                last.sync_alt();
+                last.rev += 1;
+            }
+        }
+        self.save_chat();
+        // 只有正常完成才自动发下一条；其余情况队列保留并暂停
+        let end = self.last_turn_end();
+        if end.is_normal() {
+            self.flush_queue();
+        } else if !self.pending_prompts.is_empty() {
+            self.queue_paused = true;
+            if end != TurnEnd::Cancelled {
+                self.toast(
+                    &format!(
+                        "本轮没有正常结束（{}）：队列里的 {} 条消息已保留，点「继续发送」才会发出",
+                        end.label(),
+                        self.pending_prompts.len()
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn last_turn_end(&self) -> TurnEnd {
+        self.chat_msgs
+            .last()
+            .filter(|m| !m.is_user)
+            .and_then(|m| m.stats.as_ref())
+            .map(|s| s.end)
+            .unwrap_or(TurnEnd::Failed)
+    }
+
+    /// 流式解析发现复读：截掉重复尾巴，或自动重试一次
+    fn on_chat_loop(&mut self, seq: u64) {
+        if !self.chat_busy || seq != self.active_chat_seq {
+            return;
+        }
+        self.chat_busy = false;
+        self.active_chat_seq = 0;
+        self.live_tps = 0.0;
+        let mut kept = false;
+        if let Some(last) = self.chat_msgs.last_mut() {
+            if !last.is_user {
+                let clean = strip_repetition_tail(&last.text);
+                let usable = clean.chars().filter(|c| !c.is_whitespace()).count() >= 8;
+                if usable {
+                    last.text = clean;
+                    last.reasoning = strip_repetition_tail(&last.reasoning);
+                    last.stats = None;
+                    last.sync_alt();
+                    last.rev += 1;
+                    kept = true;
+                } else {
+                    last.text.clear();
+                    last.reasoning.clear();
+                    last.error = false;
+                    last.stats = None;
+                    last.sync_alt();
+                    last.rev += 1;
+                }
+            }
+        }
+        if kept {
+            self.toast("检测到重复输出，已截断重复部分", false);
+            if let Some(last) = self.chat_msgs.last_mut() {
+                if !last.is_user {
+                    last.stats = Some(ChatStats { end: TurnEnd::LoopCut, ..Default::default() });
+                    last.sync_alt();
+                }
+            }
+            self.save_chat();
+            self.queue_paused = self.queue_paused || !self.pending_prompts.is_empty();
+            self.flush_queue();
+        } else if !self.chat_loop_retried && self.budget_conflict().is_none() {
+            self.chat_loop_retried = true;
+            let history = self.api_history();
+            self.save_chat();
+            self.toast("检测到重复输出，正在自动重试一次…", false);
+            let params = ChatParams { presence_penalty: Some(2.0), ..ChatParams::default() };
+            self.push_request_with(history, params);
+        } else {
+            if let Some(last) = self.chat_msgs.last_mut() {
+                if !last.is_user {
+                    last.error = true;
+                    last.text = "检测到重复输出，已自动停止。请点击重试。".into();
+                    last.sync_alt();
+                    last.rev += 1;
+                }
+            }
+            self.toast("检测到重复输出，已自动停止", true);
+            self.save_chat();
+            self.queue_paused = true;
+            self.flush_queue();
+        }
+    }
+
+    /// 请求本身失败（连不上、HTTP 错误、连接提前断开）
+    fn on_chat_error(&mut self, seq: u64, e: String) {
+        if !self.chat_busy || seq != self.active_chat_seq {
+            return;
+        }
+        self.chat_busy = false;
+        self.active_chat_seq = 0;
+        self.live_tps = 0.0;
+        if let Some(last) = self.chat_msgs.last_mut() {
+            last.error = true;
+            last.stats = Some(ChatStats { end: TurnEnd::Failed, note: e.clone(), ..Default::default() });
+            last.text = e;
+            last.sync_alt();
+            last.rev += 1;
+        } else {
+            self.toast("对话请求失败", true);
+        }
+        self.save_chat();
+        self.queue_paused = true;
+        self.flush_queue();
+    }
+
+    /// Esc：与停止按钮是同一个入口
+    fn esc_stop(&mut self) {
+        self.stop_generation();
+    }
+
     /// 输入框提交：编辑模式则保存编辑并重发，否则普通发送；生成中则插话排队
     fn submit_input(&mut self) {
         if self.chat_busy {
             let text = self.chat_input.trim().to_string();
-            if !text.is_empty() {
-                self.pending_prompts.push(text);
+            if !text.is_empty() || !self.attachments.is_empty() || !self.shots.is_empty() {
+                // 入队那一刻的文字、附件、图片和发送选项一起存下来
+                self.pending_prompts.push(if text.is_empty() { "（见附件）".to_string() } else { text });
+                self.pending_meta.push(QueuedMeta {
+                    attachments: std::mem::take(&mut self.attachments),
+                    shots: std::mem::take(&mut self.shots),
+                    effort: self.chat_effort.clone(),
+                    max_tokens: self.chat_max_tokens,
+                    click_at: Some(Instant::now()),
+                });
                 self.chat_input.clear();
-                self.toast(&format!("已插话排队（{} 条），当前回答完成后自动发送", self.pending_prompts.len()), false);
+                self.toast(&format!("已插话排队（{} 条），当前回答正常完成后自动发送", self.pending_prompts.len()), false);
             }
             return;
         }
@@ -2843,13 +4192,82 @@ impl GuiApp {
         }
     }
 
+    fn queue_clear(&mut self) {
+        self.pending_prompts.clear();
+        self.pending_meta.clear();
+    }
+
+    /// 用户确认继续：恢复自动发送（队列里下一条立刻发出）
+    fn resume_queue(&mut self) {
+        self.queue_paused = false;
+        self.flush_queue();
+    }
+
+    /// 发出队列里的下一条。条目只带它入队时的内容；输入框里正在写的草稿先收起来，发出去后原样放回。
+    /// 队列暂停时什么都不发。
     fn flush_queue(&mut self) {
-        if self.chat_busy || self.pending_prompts.is_empty() {
+        if self.chat_busy || self.queue_paused || self.pending_prompts.is_empty() {
             return;
         }
         let next = self.pending_prompts.remove(0);
+        let meta = if self.pending_meta.is_empty() { QueuedMeta::default() } else { self.pending_meta.remove(0) };
+        let draft = QueuedDraft {
+            input: std::mem::take(&mut self.chat_input),
+            attachments: std::mem::take(&mut self.attachments),
+            shots: std::mem::take(&mut self.shots),
+            effort: std::mem::take(&mut self.chat_effort),
+            max_tokens: self.chat_max_tokens,
+        };
         self.chat_input = next;
+        self.attachments = meta.attachments;
+        self.shots = meta.shots;
+        self.chat_effort = meta.effort;
+        self.chat_max_tokens = meta.max_tokens;
+        self.send_click_at = meta.click_at;
+        if !self.send_chat() {
+            if self.waiting_ocr.is_some() {
+                // 要等图片识别：这条留在输入区，识别完成后由 send_pending_now 发出，草稿之后再放回
+                self.deferred_draft = Some(draft);
+                return;
+            }
+            // 预算冲突等原因被拒绝：队列条目放回队首并暂停，不能丢
+            if !self.chat_input.trim().is_empty() || !self.attachments.is_empty() {
+                let queued = self.chat_input.clone();
+                let back = QueuedMeta {
+                    attachments: std::mem::take(&mut self.attachments),
+                    shots: std::mem::take(&mut self.shots),
+                    effort: self.chat_effort.clone(),
+                    max_tokens: self.chat_max_tokens,
+                    click_at: meta.click_at,
+                };
+                self.pending_prompts.insert(0, queued);
+                self.pending_meta.insert(0, back);
+                self.chat_input.clear();
+                self.queue_paused = true;
+            }
+        }
+        self.chat_input = draft.input;
+        self.attachments = draft.attachments;
+        self.shots = draft.shots;
+        self.chat_effort = draft.effort;
+        self.chat_max_tokens = draft.max_tokens;
+    }
+
+    /// 等待图片识别结束（或用户点了跳过）之后，把留在输入区的那条发出去，再放回草稿
+    fn send_pending_now(&mut self) {
+        if self.chat_busy || self.waiting_ocr.is_none() {
+            return;
+        }
+        self.waiting_ocr = None;
         self.send_chat();
+        self.skip_ocr_once = false;
+        if let Some(d) = self.deferred_draft.take() {
+            self.chat_input = d.input;
+            self.attachments = d.attachments;
+            self.shots = d.shots;
+            self.chat_effort = d.effort;
+            self.chat_max_tokens = d.max_tokens;
+        }
     }
 
     fn submit_edit(&mut self, idx: usize) {
@@ -2868,6 +4286,25 @@ impl GuiApp {
             text = "（见附件）".to_string();
         }
         let um = ChatMsg::user(text, attach);
+        {
+            let mut preview = Vec::with_capacity(idx + 1);
+            preview.extend_from_slice(&self.chat_msgs[..idx]);
+            preview.push(um.clone());
+            let plan = plan_context(
+                &preview,
+                None,
+                "",
+                self.effective_context_limit(),
+                self.chat_max_tokens as u64,
+            );
+            if let Some(c) = plan.conflict {
+                if let Some(um) = preview.last() {
+                    self.attachments = um.attach.clone();
+                }
+                self.toast(&format!("无法发送：{c}"), true);
+                return;
+            }
+        }
         self.chat_msgs.truncate(idx);
         self.chat_msgs.push(um);
         let history = self.api_history();
@@ -2932,21 +4369,34 @@ impl GuiApp {
         self.save_chat();
     }
 
-    fn api_history(&self) -> Vec<(String, String)> {
-        let mut history: Vec<(String, String)> = Vec::new();
-        let start = self.chat_msgs.len().saturating_sub(30);
-        for m in &self.chat_msgs[start..] {
-            if m.is_user {
-                history.push(("user".into(), user_content(m)));
-            } else if !m.text.is_empty() && !m.error {
-                // 历史里的复读尾巴会持续污染后续生成（连重试都复读），发送前先截掉
-                let clean = strip_repetition_tail(&m.text);
-                if !clean.trim().is_empty() {
-                    history.push(("assistant".into(), clean));
-                }
-            }
+    /// 有效上下文上限：控制器配置档位与服务端 health 上报取较小值；都没有时用保守值
+    fn effective_context_limit(&self) -> u64 {
+        let mut lim: Option<u64> = self.status.as_ref().and_then(|s| s.context).filter(|v| *v > 0);
+        if let Some(v) = parse_ctx_limit(&self.settings.context) {
+            lim = Some(lim.map(|x| x.min(v)).unwrap_or(v));
         }
-        history
+        lim.unwrap_or(32_768)
+    }
+
+    /// 当前界面的消息清单 + 未发送草稿/附件（与真正发送走同一个 plan_context）
+    fn ctx_plan(&self) -> CtxPlan {
+        let draft = if self.chat_input.trim().is_empty() && self.attachments.is_empty() {
+            None
+        } else {
+            Some((self.chat_input.as_str(), self.attachments.as_slice()))
+        };
+        plan_context(
+            &self.chat_msgs,
+            draft,
+            "",
+            self.effective_context_limit(),
+            self.chat_max_tokens as u64,
+        )
+    }
+
+    /// 请求历史 = 共用清单里的最终出站消息（不再单独维护一套截断/过滤口径）
+    fn api_history(&self) -> Vec<(String, String)> {
+        self.ctx_plan().history
     }
 
     fn save_chat(&mut self) {
@@ -2954,25 +4404,27 @@ impl GuiApp {
         for m in self.chat_msgs.iter_mut() {
             m.sync_alt();
         }
-        write_conv(
+        write_conv_meta(
             &self.chats_dir,
             self.conv_id,
             &self.chat_title,
-            &self.workspace,
+            if self.agent_mode == AgentMode::Chat { &self.workspace } else { &self.agent_project },
             updated,
             &self.chat_effort,
             self.chat_max_tokens,
             "",
             &ChatParams::default(),
             &self.chat_msgs,
+            &self.agent_meta(),
         );
         // 增量更新内存中的会话元信息：不再每次保存（拖参数时几乎每帧）都扫描目录并读取全部会话文件头
+        let saved_ws = if self.agent_mode == AgentMode::Chat { self.workspace.clone() } else { self.agent_project.clone() };
         if let Some(c) = self.convs.iter_mut().find(|c| c.id == self.conv_id) {
             if c.title != self.chat_title {
                 c.title = self.chat_title.clone();
             }
-            if c.workspace != self.workspace {
-                c.workspace = self.workspace.clone();
+            if c.workspace != saved_ws {
+                c.workspace = saved_ws;
             }
             c.updated = updated;
         } else {
@@ -2982,7 +4434,7 @@ impl GuiApp {
                 ConvMeta {
                     id: self.conv_id,
                     title: self.chat_title.clone(),
-                    workspace: self.workspace.clone(),
+                    workspace: saved_ws,
                     updated,
                     pinned: false,
                     archived: false,
@@ -3059,13 +4511,21 @@ impl GuiApp {
 
     /// 附加一个本地文本文件到待发送列表
     fn attach_path(&mut self, p: &std::path::Path, name_override: Option<String>) {
-        let name = name_override.unwrap_or_else(|| {
+        let mut name = name_override.unwrap_or_else(|| {
             p.file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| p.to_string_lossy().to_string())
         });
+        // 同名文件（比如不同目录下的 notes.txt）也要带上：名字加序号区分，不静默忽略
+        let mut dup = 0usize;
         if self.attachments.iter().any(|a| a.name == name) {
-            return;
+            let base = name.clone();
+            let mut n = 2;
+            while self.attachments.iter().any(|a| a.name == format!("{base}（{n}）")) {
+                n += 1;
+            }
+            dup = n;
+            name = format!("{base}（{n}）");
         }
         let Ok(meta) = std::fs::metadata(p) else {
             self.toast(&format!("无法读取文件：{name}"), true);
@@ -3089,8 +4549,16 @@ impl GuiApp {
             self.toast(&format!("空文件，未附加：{name}"), true);
             return;
         }
-        self.attachments.push(Attach { name: name.clone(), content });
-        self.toast(&format!("已附加文件：{name}"), false);
+        self.attachments.push(Attach {
+            name: name.clone(),
+            content,
+            src: Some(AttachSrc { path: p.to_path_buf(), len: meta.len(), mtime: meta.modified().ok() }),
+        });
+        if dup > 0 {
+            self.toast(&format!("已附加文件：{name}（第 {dup} 个同名文件，两个都会发送）"), false);
+        } else {
+            self.toast(&format!("已附加文件：{name}"), false);
+        }
     }
 
     /// 把输入里的 @相对路径 解析为工作区文件并自动附加
@@ -3103,29 +4571,91 @@ impl GuiApp {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .collect();
+        let ws_canon = std::fs::canonicalize(&self.workspace).ok();
         for tok in tokens {
             if self.attachments.iter().any(|a| a.name == tok) {
                 continue;
             }
-            let rel = PathBuf::from(&self.workspace).join(&tok);
-            if rel.is_file() {
-                self.attach_path(&rel, Some(tok.clone()));
-            } else {
-                let abs = PathBuf::from(&tok);
-                if abs.is_file() {
-                    self.attach_path(&abs, Some(tok.clone()));
+            // 只允许工作区内的真实路径；绝对路径和 ..、符号链接逃逸一律拒绝。
+            let attached = match ws_canon
+                .as_ref()
+                .and_then(|ws| mention_candidate(ws, std::path::Path::new(&self.workspace), &tok))
+            {
+                Some(canon) => {
+                    self.attach_path(&canon, Some(tok.clone()));
+                    true
                 }
+                None => false,
+            };
+            if !attached {
+                // 找不到的 @文件 不能当作没这回事
+                self.toast(&format!("没有找到 @{tok}，没有附加这个文件"), true);
             }
         }
     }
 
+    /// 取消当前生成但不动草稿和队列（离开会话、删除会话时用）
     fn cancel_if_busy(&mut self) {
         if self.chat_busy {
             let _ = self.tx.send(Cmd::CancelChat);
             self.chat_busy = false;
             self.web_pending = false;
             self.active_chat_seq = 0;
-            self.pending_prompts.clear();
+            self.waiting_ocr = None;
+            self.queue_paused = true;
+            // 被取消的这轮要看得出来：补上「已停止」的终态，免得半截回答被当成完整的
+            if let Some(last) = self.chat_msgs.last_mut() {
+                if !last.is_user && last.stats.is_none() {
+                    last.stats = Some(ChatStats { cancelled: true, end: TurnEnd::Cancelled, ..Default::default() });
+                    last.sync_alt();
+                    last.rev += 1;
+                }
+            }
+            self.save_chat();
+        }
+        if self.agent_handle.is_some() || self.agent_pending_perm.is_some() || self.agent_busy || self.agent_starting {
+            self.agent_abort("已停止当前任务（切换/取消），未决授权失效");
+        }
+    }
+
+    /// 离开当前会话：把没发出去的草稿、附件、图片卡片和它自己的队列存起来
+    fn stash_draft(&mut self) {
+        if self.conv_id == 0 {
+            return;
+        }
+        let has = !self.chat_input.is_empty()
+            || !self.attachments.is_empty()
+            || !self.shots.is_empty()
+            || !self.pending_prompts.is_empty();
+        if has {
+            self.drafts.insert(
+                self.conv_id,
+                ConvDraft {
+                    input: std::mem::take(&mut self.chat_input),
+                    attachments: std::mem::take(&mut self.attachments),
+                    shots: std::mem::take(&mut self.shots),
+                    queue: std::mem::take(&mut self.pending_prompts),
+                    meta: std::mem::take(&mut self.pending_meta),
+                    paused: self.queue_paused,
+                },
+            );
+        } else {
+            self.drafts.remove(&self.conv_id);
+        }
+        self.queue_paused = false;
+        self.waiting_ocr = None;
+        self.deferred_draft = None;
+    }
+
+    /// 进入一个会话：放回它存着的草稿和队列
+    fn restore_draft(&mut self, id: u64) {
+        if let Some(d) = self.drafts.remove(&id) {
+            self.chat_input = d.input;
+            self.attachments = d.attachments;
+            self.shots = d.shots;
+            self.pending_prompts = d.queue;
+            self.pending_meta = d.meta;
+            self.queue_paused = d.paused;
         }
     }
 
@@ -3140,7 +4670,11 @@ impl GuiApp {
         self.conv_menu = None;
         self.msg_menu = None;
         self.composer_menu = None;
-        self.pending_prompts.clear();
+        self.queue_clear();
+        self.queue_paused = false;
+        self.shots.clear();
+        self.waiting_ocr = None;
+        self.skip_ocr_once = false;
         self.web_pending = false;
         self.attachments.clear();
         self.chat_input.clear();
@@ -3149,17 +4683,18 @@ impl GuiApp {
         self.scroll_bottom_req = false;
         self.live_tps = 0.0;
         self.live_tokens = 0;
+        self.agent_reset_runtime();
     }
 
     fn new_conv(&mut self) {
-        // 当前已是空白新对话时不重复创建，避免堆一堆空会话
+        // 当前已是空白新对话时不重复创建，避免堆一堆空会话（正在写的草稿保留）
         if self.chat_msgs.is_empty() && self.chat_title == "新对话" {
-            self.reset_conv_state();
             self.renaming = None;
             self.jump_bottom();
             return;
         }
         self.cancel_if_busy();
+        self.stash_draft();
         self.save_chat();
         let id = self
             .next_conv_id
@@ -3170,6 +4705,15 @@ impl GuiApp {
         self.chat_title = "新对话".to_string();
         self.chat_msgs.clear();
         self.chat_max_tokens = CHAT_MAX_TOKENS;
+        self.agent_mode = AgentMode::Chat;
+        self.agent_session_id.clear();
+        self.agent_backend.clear();
+        self.agent_model = agent::AGENT_MODEL.to_string();
+        self.agent_permission = agent_ui::default_permission(AgentMode::Chat).to_string();
+        self.agent_status.clear();
+        self.agent_project.clear();
+        self.agent_project_input.clear();
+        self.agent_init_note.clear();
         self.jump_bottom();
         self.warmup_armed = true;
         // 新会话若被当前搜索词过滤掉会显得“没创建成功”，创建时清空搜索
@@ -3185,12 +4729,47 @@ impl GuiApp {
             self.chat_msgs = d.msgs;
             self.chat_effort = norm_effort(&d.effort);
             self.chat_max_tokens = CHAT_MAX_TOKENS;
-            if !d.workspace.is_empty() && d.workspace != self.workspace {
-                self.workspace = d.workspace;
-                self.refresh_ws_files();
+            let meta = d.agent;
+            self.agent_mode = meta.mode;
+            self.agent_session_id = meta.session_id;
+            self.agent_backend = meta.backend;
+            self.agent_model = if meta.model.trim().is_empty() { agent::AGENT_MODEL.to_string() } else { meta.model };
+            self.agent_permission = if meta.permission.trim().is_empty() {
+                agent_ui::default_permission(meta.mode).to_string()
+            } else {
+                meta.permission
+            };
+            self.agent_project.clear();
+            self.agent_project_input.clear();
+            self.agent_init_note.clear();
+            if meta.mode == AgentMode::Chat {
+                self.agent_status = meta.last_status;
+                if !d.workspace.is_empty() && d.workspace != self.workspace {
+                    self.workspace = d.workspace;
+                    self.refresh_ws_files();
+                }
+            } else {
+                let raw = d.workspace;
+                self.agent_project_input = raw.clone();
+                if !raw.trim().is_empty() {
+                    match agent::audit_project(Path::new(&raw)) {
+                        Ok(p) => self.agent_project = p.to_string_lossy().to_string(),
+                        Err(_) => {
+                            self.agent_init_note = "已保存的项目路径未通过校验；只读/Agent 不会回落到部署目录，请重新选择。".into();
+                        }
+                    }
+                }
+                self.agent_status = if self.agent_project.is_empty() && !raw.trim().is_empty() {
+                    "项目无效，请重新选择有效项目".into()
+                } else if meta.last_status.trim().is_empty() {
+                    "未启动".into()
+                } else {
+                    meta.last_status
+                };
             }
             self.jump_bottom();
             self.warmup_armed = true;
+            self.restore_draft(id);
         }
     }
 
@@ -3199,6 +4778,7 @@ impl GuiApp {
             return;
         }
         self.cancel_if_busy();
+        self.stash_draft();
         self.save_chat();
         self.load_conv(id);
     }
@@ -3210,6 +4790,7 @@ impl GuiApp {
 
     fn delete_conv(&mut self, id: u64) {
         self.cancel_if_busy();
+        self.drafts.remove(&id);
         let _ = std::fs::remove_file(conv_path(&self.chats_dir, id));
         let _ = std::fs::remove_file(self.chats_dir.join(format!("{id}.pin")));
         let _ = std::fs::remove_file(self.chats_dir.join(format!("{id}.arch")));
@@ -3230,6 +4811,15 @@ impl GuiApp {
                 self.conv_id = id;
                 self.chat_title = "新对话".to_string();
                 self.chat_msgs.clear();
+                self.agent_mode = AgentMode::Chat;
+                self.agent_session_id.clear();
+                self.agent_backend.clear();
+                self.agent_model = agent::AGENT_MODEL.to_string();
+                self.agent_permission = agent_ui::default_permission(AgentMode::Chat).to_string();
+                self.agent_status.clear();
+                self.agent_project.clear();
+                self.agent_project_input.clear();
+                self.agent_init_note.clear();
                 self.jump_bottom();
                 self.save_chat();
             }
@@ -3253,7 +4843,7 @@ impl GuiApp {
             .map(|c| c.updated)
             .unwrap_or_else(now_secs);
         if let Some(d) = read_conv(&self.chats_dir, id) {
-            write_conv(
+            write_conv_meta(
                 &self.chats_dir,
                 id,
                 t,
@@ -3264,6 +4854,7 @@ impl GuiApp {
                 &d.system,
                 &d.params,
                 &d.msgs,
+                &d.agent,
             );
             if let Some(c) = self.convs.iter_mut().find(|c| c.id == id) {
                 c.title = t.to_string();
@@ -3547,30 +5138,68 @@ impl GuiApp {
                             if nav_item(ui, "设置", Tab::Settings, self.tab == Tab::Settings) {
                                 self.tab = Tab::Settings;
                             }
-                            ui.add_space(12.0);
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("会话模式").size(10.5).color(DIM));
+                            ui.add_space(4.0);
+                            let mut want_mode: Option<AgentMode> = None;
+                            ui.horizontal(|ui| {
+                                let modes = [
+                                    (AgentMode::Chat, "聊天"),
+                                    (AgentMode::ReadOnly, "只读分析"),
+                                    (AgentMode::Agent, "Agent"),
+                                ];
+                                for (i, (m, label)) in modes.into_iter().enumerate() {
+                                    if i > 0 {
+                                        ui.add_space(4.0);
+                                    }
+                                    let selected = self.agent_mode == m;
+                                    let kind = if selected { BtnKind::Primary } else { BtnKind::Secondary };
+                                    if paint_button(ui, label, kind, true, 58.0, 24.0).clicked() {
+                                        want_mode = Some(m);
+                                    }
+                                }
+                            });
+                            if let Some(m) = want_mode {
+                                if m != self.agent_mode {
+                                    self.agent_set_mode(m);
+                                }
+                            }
+                            ui.add_space(3.0);
+                            let mode_hint = match self.agent_mode {
+                                AgentMode::Chat => "普通聊天：不启动 CLI",
+                                AgentMode::ReadOnly => "只读分析：需显式选择项目",
+                                AgentMode::Agent => "Agent：写入需逐次授权",
+                            };
+                            ui.label(RichText::new(mode_hint).size(10.0).color(MUTED));
+                            ui.add_space(8.0);
                             if paint_button(ui, "+  新对话", BtnKind::Secondary, !self.chat_busy, 184.0, 32.0).clicked() {
                                 self.new_conv();
                             }
                             ui.add_space(6.0);
                             // 新建对话使用的工作区文件夹，可随时切换
-                            let ws_short = short_ws(&self.workspace);
+                            let ws_short = if self.agent_mode == AgentMode::Chat { short_ws(&self.workspace) } else { short_ws(&self.agent_project) };
                             let (wr, wresp) = ui.allocate_exact_size(vec2(184.0, 28.0), Sense::click());
                             let wp = ui.painter().clone();
                             wp.rect_filled(wr, Rounding::same(8.0), if wresp.hovered() { Color32::from_rgb(0x26, 0x26, 0x2C) } else { PANEL2 });
                             wp.text(
                                 egui::pos2(wr.left() + 10.0, wr.center().y),
                                 Align2::LEFT_CENTER,
-                                truncate_px(&format!("文件夹：{ws_short}"), 152.0, 11.5),
+                                truncate_px(&format!("{}：{ws_short}", if self.agent_mode == AgentMode::Chat { "文件夹" } else { "项目" }), 152.0, 11.5),
                                 FontId::new(11.5, FontFamily::Proportional),
                                 if wresp.hovered() { TEXT } else { MUTED },
                             );
                             let wresp = wresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("选择新建对话使用的本地文件夹");
                             if wresp.clicked() {
-                                if let Some(p) = pick_folder(&self.workspace) {
-                                    self.workspace = p;
-                                    self.refresh_ws_files();
-                                    self.save_chat();
-                                    self.toast(&format!("工作区已切换：{}", self.workspace), false);
+                                let initial = if self.agent_mode == AgentMode::Chat { self.workspace.clone() } else { self.agent_project.clone() };
+                                if let Some(p) = pick_folder(&initial) {
+                                    if self.agent_mode == AgentMode::Chat {
+                                        self.workspace = p;
+                                        self.refresh_ws_files();
+                                        self.save_chat();
+                                        self.toast(&format!("工作区已切换：{}", self.workspace), false);
+                                    } else {
+                                        self.agent_set_project(&p);
+                                    }
                                 }
                             }
                             ui.add_space(8.0);
@@ -3967,6 +5596,19 @@ impl GuiApp {
                 ui.label(RichText::new(hms_now()).size(14.0).color(MUTED).family(FontFamily::Monospace));
             });
         });
+        let iso = crate::isolated_enabled();
+        if iso {
+            // 隔离候选横幅：一眼看出这不是正式控制台，也不管理正式服务
+            let home = crate::isolated_home().map(|p| p.display().to_string()).unwrap_or_default();
+            ui.label(
+                RichText::new(format!(
+                    "隔离候选 · 不管理正式服务，不联网{} · home {home}",
+                    if crate::real_model_relay_enabled() { "（真模型转发层已开启）" } else { "" }
+                ))
+                .size(12.5)
+                .color(WARN),
+            );
+        }
         ui.add_space(14.0);
 
         // 状态主卡
@@ -4023,6 +5665,7 @@ impl GuiApp {
                             s.port,
                             if loaded { "模型已加载，正在占用显存与内存" } else { "模型空闲已卸载，下次请求自动加载" }
                         ),
+                        Some(s) if iso => format!("端口 {} 无响应（隔离候选只连接测试端点，不启动服务）", s.port),
                         Some(s) => format!("端口 {} 无响应，点击「启动服务」拉起本地模型", s.port),
                     };
                     p.text(
@@ -4134,18 +5777,22 @@ impl GuiApp {
                 // 操作行
                 let busy = self.busy;
                 ui.horizontal(|ui| {
-                    if paint_button(ui, "启动服务", BtnKind::Primary, !busy && !up, 106.0, 38.0).clicked() {
+                    if paint_button(ui, "启动服务", BtnKind::Primary, !busy && !up && !iso, 106.0, 38.0).clicked() {
                         let _ = self.tx.send(Cmd::Start);
                     }
                     ui.add_space(8.0);
-                    if paint_button(ui, "重启服务", BtnKind::Secondary, !busy && up, 106.0, 38.0).clicked() {
+                    if paint_button(ui, "重启服务", BtnKind::Secondary, !busy && up && !iso, 106.0, 38.0).clicked() {
                         let _ = self.tx.send(Cmd::Restart);
                     }
                     ui.add_space(8.0);
-                    if paint_button(ui, "停止服务", BtnKind::Danger, !busy && up, 106.0, 38.0).clicked() {
+                    if paint_button(ui, "停止服务", BtnKind::Danger, !busy && up && !iso, 106.0, 38.0).clicked() {
                         let _ = self.tx.send(Cmd::Stop);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if iso {
+                            ui.label(RichText::new("开机自启：隔离候选不管理").size(13.0).color(DIM));
+                            return;
+                        }
                         let auto_on = autostart.is_some();
                         let resp = toggle_switch(ui, "autostart_sw", auto_on);
                         ui.add_space(10.0);
@@ -4161,15 +5808,19 @@ impl GuiApp {
 
         ui.add_space(14.0);
 
-        // 左：运行设置 / 右：运行日志
-        let left_w = ((w - 20.0) * 0.33).clamp(330.0, 420.0);
+        // 左：运行设置 / 右：运行日志（左列至少容纳 76px 标签 + 282px 分段控件 + 内边距）
+        let left_w = ((w - 20.0) * 0.42).clamp(410.0, 460.0);
+        let right_w = (w - left_w - 20.0).max(240.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
                 self.draw_settings_card(ui, autostart.is_some(), up, loaded, self.busy);
             });
             ui.add_space(20.0);
-            let rw = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(rw, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(right_w);
+                ui.set_max_width(right_w);
                 self.draw_logs_card(ui, up);
             });
         });
@@ -4185,21 +5836,35 @@ impl GuiApp {
                 ui.set_width(ui.available_width());
                 // 424 内高 + 36 内边距 = 460，与右侧日志卡等高，默认 1180×820 窗口内整页不出现滚动条
                 ui.set_min_height(424.0);
-                card_title(ui, "运行设置", "保存后自动重启生效");
-                ui.add_space(14.0);
+                card_title(ui, "运行设置", if crate::isolated_enabled() { "隔离候选：只写入自己的配置，不重启服务" } else { "保存后自动重启生效" });
+                ui.add_space(10.0);
 
                 setting_row(ui, "默认思考档", |ui| {
-                    segmented(ui, "effort", &["high", "xhigh"], &mut self.draft_effort)
+                    // P2-07：实测 High/XHigh 在 chat_template 里渲染相同（High 被改写成 xhigh），暂合并显示；
+                    // 默认值仍保存在配置里，需要区分时再还原分段控件。
+                    copyable_label(ui, "High（默认）", RichText::new("High（默认）").size(12.0).color(TEXT2));
+                    false
                 });
-                ui.add_space(12.0);
+                // 说明文字单独一行，放在设置行下面，避免和左侧 "默认思考档" 标签重叠
+                let desc = "实测与 XHigh 等效；后端仍会思考，不支持关闭";
+                let desc_resp = ui.add(
+                    egui::Label::new(RichText::new(desc).size(10.5).color(DIM))
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                );
+                copy_menu(&desc_resp, desc.to_string());
+                ui.add_space(10.0);
+                let ctx_opts: Vec<String> = display_contexts(&self.settings.supported_contexts, &self.draft_context);
+                let ctx_opts: Vec<&str> = ctx_opts.iter().map(String::as_str).collect();
                 setting_row(ui, "上下文档位", |ui| {
-                    segmented(ui, "ctx", &["64k", "128k", "300k", "512k"], &mut self.draft_context)
+                    segmented(ui, "ctx", &ctx_opts, &mut self.draft_context)
                 });
-                ui.add_space(12.0);
+                ui.add_space(10.0);
+                let mode_opts: Vec<&str> = self.settings.supported_modes.iter().map(String::as_str).collect();
                 setting_row(ui, "路由模式", |ui| {
-                    segmented(ui, "mode", &["exact"], &mut self.draft_mode)
+                    segmented(ui, "mode", &mode_opts, &mut self.draft_mode)
                 });
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 setting_row(ui, "空闲卸载", |ui| {
                     let mut cur = format!("{}s", self.draft_idle);
                     if segmented(ui, "idle", &["60s", "120s", "300s", "600s"], &mut cur) {
@@ -4211,43 +5876,86 @@ impl GuiApp {
                     false
                 });
 
-                ui.add_space(16.0);
+                ui.add_space(12.0);
                 let dirty = self.draft_effort != self.settings.effort
                     || self.draft_context != self.settings.context
                     || self.draft_mode != self.settings.mode
                     || self.draft_idle != self.settings.idle;
+                let mode_ok = self.settings.supported_modes.iter().any(|m| *m == self.draft_mode);
+                if !dirty || crate::isolated_enabled() {
+                    self.confirm_save = false;
+                }
+                let changes = crate::preflight::Values {
+                    context: self.draft_context.clone(),
+                    mode: self.draft_mode.clone(),
+                    idle_unload_s: self.draft_idle,
+                }
+                .changes_vs(&crate::preflight::Values {
+                    context: self.settings.context.clone(),
+                    mode: self.settings.mode.clone(),
+                    idle_unload_s: self.settings.idle,
+                });
+                let changes = changes_text(&changes);
+                let send_save = |this: &mut Self| {
+                    let _ = this.tx.send(Cmd::SaveSettings {
+                        effort: this.draft_effort.clone(),
+                        context: this.draft_context.clone(),
+                        mode: this.draft_mode.clone(),
+                        idle: this.draft_idle,
+                    });
+                };
                 ui.horizontal(|ui| {
-                    if paint_button(
-                        ui,
-                        if dirty { "保存并重启" } else { "已保存" },
-                        BtnKind::Primary,
-                        !busy && dirty,
-                        112.0,
-                        36.0,
-                    )
-                    .clicked()
-                    {
-                        let _ = self.tx.send(Cmd::SaveSettings {
-                            effort: self.draft_effort.clone(),
-                            context: self.draft_context.clone(),
-                            mode: self.draft_mode.clone(),
-                            idle: self.draft_idle,
-                        });
-                    }
-                    ui.add_space(10.0);
-                    let hint = if self.draft_mode == "max" {
-                        "仅支持 exact 路由"
-                    } else if dirty {
-                        "有未保存的修改"
+                    if self.confirm_save && !crate::isolated_enabled() {
+                        // 需要重启的设置：先列出变化，确认后才写入配置、停止旧服务
+                        ui.label(RichText::new(format!("保存并重启：{changes}")).size(12.0).color(WARN));
+                        ui.add_space(8.0);
+                        if paint_button(ui, "确认", BtnKind::Primary, !busy, 58.0, 32.0).clicked() {
+                            self.confirm_save = false;
+                            send_save(self);
+                        }
+                        ui.add_space(6.0);
+                        if paint_button(ui, "取消", BtnKind::Secondary, true, 58.0, 32.0).clicked() {
+                            self.confirm_save = false;
+                        }
                     } else {
-                        "当前配置已生效"
-                    };
-                    ui.label(RichText::new(hint).size(11.5).color(if dirty { WARN } else { DIM }));
+                        if paint_button(
+                            ui,
+                            if crate::isolated_enabled() { if dirty { "保存到隔离配置" } else { "已保存" } } else if dirty { "保存并重启" } else { "已保存" },
+                            BtnKind::Primary,
+                            !busy && dirty,
+                            112.0,
+                            36.0,
+                        )
+                        .clicked()
+                        {
+                            if crate::isolated_enabled() {
+                                send_save(self);
+                            } else {
+                                self.confirm_save = true;
+                            }
+                        }
+                        ui.add_space(10.0);
+                        // 路由模式现阶段只支持 exact；不再推荐 balanced/max
+                        let hint = if !mode_ok {
+                            "当前路由模式不受支持：启动脚本现阶段只接受 exact，保存前请改过来"
+                        } else if dirty {
+                            "有未保存的修改"
+                        } else {
+                            "当前配置已生效"
+                        };
+                        let hint_resp = ui.add(
+                            egui::Label::new(RichText::new(hint).size(11.5).color(if dirty || !mode_ok { WARN } else { DIM }))
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        copy_menu(&hint_resp, hint.to_string());
+                        hint_resp.on_hover_text(hint);
+                    }
                 });
 
-                ui.add_space(18.0);
+                ui.add_space(12.0);
                 ui.label(RichText::new("服务信息").size(12.0).color(DIM));
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 let s = self.status.clone().unwrap_or_default();
                 let model_text = match &self.status {
                     None => "—".to_string(),
@@ -4258,7 +5966,7 @@ impl GuiApp {
                 let info_rows: Vec<(&str, String)> = vec![
                     ("模型状态", model_text),
                     ("服务端口", if s.port == 0 { "—".into() } else { format!("{}", s.port) }),
-                    ("开机自启", if auto_on { "已开启".into() } else { "未开启".into() }),
+                    ("开机自启", if crate::isolated_enabled() { "隔离候选不管理".to_string() } else if auto_on { "已开启".into() } else { "未开启".into() }),
                     ("启动脚本", short_path(&s.start_script)),
                     ("日志文件", short_path(&s.log_file)),
                     (
@@ -4277,18 +5985,19 @@ impl GuiApp {
                 ];
                 for (k, v) in info_rows {
                     ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(vec2(72.0, 22.0), Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(RichText::new(k).size(12.5).color(MUTED));
+                        ui.allocate_ui_with_layout(vec2(72.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                            copyable_label(ui, k, RichText::new(k).size(12.5).color(MUTED));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let rt = RichText::new(&v).size(12.5).color(TEXT2).family(FontFamily::Proportional);
-                            let resp = ui.add(egui::Label::new(rt).truncate());
-                            if matches!(k, "启动脚本" | "日志文件") && v.len() > 10 {
+                            let resp = ui.add(egui::Label::new(rt).truncate().sense(egui::Sense::click()));
+                            copy_menu(&resp, v.clone());
+                            if v.len() > 8 {
                                 resp.on_hover_text(&v);
                             }
                         });
                     });
-                    ui.add_space(7.0);
+                    ui.add_space(3.0);
                 }
             });
     }
@@ -4301,7 +6010,9 @@ impl GuiApp {
             .rounding(Rounding::same(16.0))
             .inner_margin(Margin::symmetric(20.0, 18.0))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let card_w = ui.available_width();
+                ui.set_width(card_w);
+                ui.set_max_width(card_w);
                 ui.set_min_height(424.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("运行日志").size(15.0).color(TEXT).family(bold()));
@@ -4389,43 +6100,26 @@ impl GuiApp {
     // 对话
     // -----------------------------------------------------------------------
 
-    /// 上下文用量（WorkBuddy 风格）：used 优先取最近一次回复的真实 tokens，
-    /// 分类按字符量估算占比（对话 / 附件）。
+    /// 上下文用量（WorkBuddy 风格）：环形/分段展示「本次预计发送」，
+    /// 与请求构造共用 CtxPlan；上次实测另存于 plan.last_actual 分列显示。
     fn ctx_breakdown(&self) -> Option<CtxUsage> {
-        let limit = self.status.as_ref().and_then(|s| s.context)?;
-        let mut conv_t = 0u64;
-        let mut att_t = 0u64;
-        for m in &self.chat_msgs {
-            conv_t += estimate_tokens(&m.text) + estimate_tokens(&m.reasoning);
-            for a in &m.attach {
-                att_t += estimate_tokens(&a.content);
-            }
-        }
-        for a in &self.attachments {
-            att_t += estimate_tokens(&a.content);
-        }
-        let est = conv_t + att_t;
-        if est == 0 {
+        let plan = self.ctx_plan();
+        if plan.estimated_send_total == 0 && plan.last_actual.is_none() && !plan.over_budget {
             return None;
         }
-        let real = self
-            .chat_msgs
-            .iter()
-            .rev()
-            .find(|m| !m.is_user && m.stats.is_some())
-            .and_then(|m| m.stats.as_ref())
-            .map(|s| s.prompt_tokens as u64 + s.completion_tokens as u64)
-            .map(|v| v + if self.chat_busy { self.live_tokens as u64 } else { 0 });
-        let used = real.unwrap_or(est).min(limit);
-        let scale = used as f64 / est as f64;
+        let limit = plan.effective_limit.max(1);
+        let used = plan.estimated_send_total.min(limit);
         let mut cats: Vec<(&'static str, Color32, u64)> = Vec::new();
-        if conv_t > 0 {
-            cats.push(("对话", CAT_CONV, (conv_t as f64 * scale).round() as u64));
+        if plan.system_tokens > 0 {
+            cats.push(("系统", CAT_SYSTEM, plan.system_tokens));
         }
-        if att_t > 0 {
-            cats.push(("附件", CAT_ATTACH, (att_t as f64 * scale).round() as u64));
+        if plan.conversation_tokens > 0 {
+            cats.push(("对话", CAT_CONV, plan.conversation_tokens));
         }
-        Some(CtxUsage { used, limit, cats })
+        if plan.attachment_tokens > 0 {
+            cats.push(("附件", CAT_ATTACH, plan.attachment_tokens));
+        }
+        Some(CtxUsage { used, limit, cats, plan })
     }
 
     /// 设置页：快捷键说明 + 运行信息（上下文用量按 WorkBuddy 样式放在输入框里，不放这里）
@@ -4486,7 +6180,8 @@ impl GuiApp {
                 ] {
                     ui.horizontal(|ui| {
                         // 固定列必须用 allocate_exact_size + 自绘（allocate_ui_with_layout 在横向布局里宽度会塌缩）
-                        let (r, _) = ui.allocate_exact_size(vec2(96.0, 26.0), Sense::hover());
+                        let (r, kresp) = ui.allocate_exact_size(vec2(96.0, 26.0), Sense::click());
+                        copy_menu(&kresp, k.to_string());
                         ui.painter().text(
                             egui::pos2(r.left(), r.center().y),
                             Align2::LEFT_CENTER,
@@ -4494,7 +6189,7 @@ impl GuiApp {
                             FontId::new(12.5, FontFamily::Proportional),
                             MUTED,
                         );
-                        ui.label(RichText::new(v).size(12.5).color(TEXT2));
+                        copyable_label(ui, &v, RichText::new(&v).size(12.5).color(TEXT2));
                     });
                 }
             });
@@ -4518,7 +6213,8 @@ impl GuiApp {
                     ("API Key", if key.is_empty() { "—".to_string() } else { key.clone() }),
                 ] {
                     ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(96.0, 26.0), Sense::hover());
+                        let (r, kresp) = ui.allocate_exact_size(vec2(96.0, 26.0), Sense::click());
+                        copy_menu(&kresp, k.to_string());
                         ui.painter().text(
                             egui::pos2(r.left(), r.center().y),
                             Align2::LEFT_CENTER,
@@ -4526,7 +6222,7 @@ impl GuiApp {
                             FontId::new(12.5, FontFamily::Proportional),
                             MUTED,
                         );
-                        ui.label(RichText::new(v).size(12.5).color(TEXT2).family(FontFamily::Monospace));
+                        copyable_label(ui, &v, RichText::new(&v).size(12.5).color(TEXT2).family(FontFamily::Monospace));
                     });
                 }
                 ui.add_space(10.0);
@@ -4546,8 +6242,10 @@ impl GuiApp {
                     }
                 });
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new("指导书：README.md")
+                copyable_label(
+                    ui,
+                    "接入说明：见仓库 INSTALL.md",
+                    RichText::new("接入说明：见仓库 INSTALL.md")
                         .size(11.5)
                         .color(MUTED)
                         .family(FontFamily::Monospace),
@@ -4556,6 +6254,9 @@ impl GuiApp {
     }
 
     fn draw_chat(&mut self, ui: &mut egui::Ui, up: bool) {
+        if self.agent_mode != AgentMode::Chat {
+            return self.draw_agent(ui, up);
+        }
         // 统一内容栏：顶栏、参数/系统提示面板、消息区、输入区共用同一 max 860px 居中列，
         // 左右边界严格对齐（此前面板/顶栏占满整宽而消息与输入区居中 860，两侧各错开 23px）。
         let full_w = ui.available_width();
@@ -4572,8 +6273,7 @@ impl GuiApp {
                 self.ctx_popover = false;
             }
         } else if self.chat_busy && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            let _ = self.tx.send(Cmd::CancelChat);
-            self.cancel_web_now();
+            self.esc_stop();
         } else if !self.chat_busy
             && self.editing.is_some()
             && active_mention(&self.chat_input).is_none()
@@ -4945,6 +6645,7 @@ impl GuiApp {
                     Layout::top_down(Align::Min),
                     |ui| {
                         let mut remove_shot: Option<usize> = None;
+                        let mut retry_shot: Option<usize> = None;
                         let mut remove_attach: Option<usize> = None;
                         for (i, sh) in self.shots.iter().enumerate() {
                             let dims = if sh.w > 0 && sh.h > 0 {
@@ -4958,10 +6659,12 @@ impl GuiApp {
                             };
                             let sub = if sh.ocr_pending {
                                 "识别文字中…".to_string()
+                            } else if let Some(e) = &sh.ocr_failed {
+                                format!("文字识别失败：{} · {}", e.chars().take(60).collect::<String>(), dims)
                             } else if let Some(t) = &sh.ocr {
                                 format!("OCR {} 字 · {}", t.chars().count(), dims)
                             } else {
-                                format!("未识别出文字 · {}", dims)
+                                format!("图片上没有文字 · {}", dims)
                             };
                             if attach_card(
                                 ui,
@@ -4974,6 +6677,9 @@ impl GuiApp {
                                 &format!("shot{i}"),
                             ) {
                                 remove_shot = Some(i);
+                            }
+                            if !sh.ocr_pending && sh.ocr_failed.is_some() && small_link(ui, "重试识别", ACCENT_HOVER).clicked() {
+                                retry_shot = Some(i);
                             }
                             ui.add_space(8.0);
                         }
@@ -4995,6 +6701,9 @@ impl GuiApp {
                         }
                         if let Some(i) = remove_shot {
                             self.shots.remove(i);
+                        }
+                        if let Some(i) = retry_shot {
+                            self.retry_ocr(i);
                         }
                         if let Some(i) = remove_attach {
                             self.attachments.remove(i);
@@ -5048,6 +6757,28 @@ impl GuiApp {
                             self.composer_edit_h = (self.composer_edit_h - hresp.drag_delta().y).clamp(80.0, 340.0);
                         }
                         ui.add_space(2.0);
+                        // P2：预算省略/冲突提示与真正发送共用同一份 CtxPlan
+                        let hint_plan = self.ctx_plan();
+                        if let Some(c) = &hint_plan.conflict {
+                            ui.add(
+                                egui::Label::new(RichText::new(format!("⚠ {c}")).size(11.5).color(WARN))
+                                    .wrap(),
+                            );
+                            ui.add_space(2.0);
+                        } else if !hint_plan.omitted.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "上下文预算：{}；原记录仍可查看，固定项已保留；未实现自动摘要，可固定关键轮次或开启新会话。",
+                                        hint_plan.omitted_label()
+                                    ))
+                                    .size(11.5)
+                                    .color(MUTED),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(2.0);
+                        }
                         let edit_h = self.composer_edit_h.clamp(80.0, 340.0);
                         let hint = if self.editing.is_some() {
                             "修改消息后按 Enter 保存并重新发送（会丢弃此消息之后的回复）…"
@@ -5126,11 +6857,11 @@ impl GuiApp {
                                 self.shot_menu_open_at = Instant::now();
                             }
                             ui.add_space(4.0);
-                            let web_kind = if self.web_search { BtnKind::GhostOn } else { BtnKind::Ghost };
-                            if paint_button(ui, "联网搜索", web_kind, true, 66.0, 30.0)
-                                .on_hover_text("开启后发送前先联网搜索，并把结果内嵌给本地模型；再点一次关闭")
-                                .clicked()
-                            {
+                            let iso = crate::isolated_enabled();
+                            let web_kind = if self.web_search && !iso { BtnKind::GhostOn } else { BtnKind::Ghost };
+                            let web_btn = paint_button(ui, "联网搜索", web_kind, !iso, 66.0, 30.0)
+                                .on_hover_text(if iso { "隔离候选已禁用联网搜索" } else { "开启后发送前先联网搜索，并把结果内嵌给本地模型；再点一次关闭" });
+                            if web_btn.clicked() && !iso {
                                 self.web_search = !self.web_search;
                             }
                             if self.editing.is_some() {
@@ -5140,9 +6871,9 @@ impl GuiApp {
                                 }
                             }
                             ui.add_space(6.0);
-                            // 思考档：High / XHigh 二选一下拉
-                            let is_xhigh = self.chat_effort == "xhigh";
-                            let label = if is_xhigh { "XHigh" } else { "High" };
+                            // 思考档：实测 High 与 XHigh 后端渲染相同，合并显示为 High；
+                            // 不提供/不承诺「关闭思考」，旧配置里的 xhigh 原样保留。
+                            let label = "High";
                             let (er, eresp) = ui.allocate_exact_size(vec2(74.0, 30.0), Sense::click());
                             let p = ui.painter().clone();
                             let hov = eresp.hovered();
@@ -5164,9 +6895,7 @@ impl GuiApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if self.chat_busy {
                                     if stop_button(ui).clicked() {
-                                        self.pending_prompts.clear();
-                                        let _ = self.tx.send(Cmd::CancelChat);
-                                        self.cancel_web_now();
+                                        self.stop_generation();
                                     }
                                     ui.add_space(8.0);
                                     let mut txt = if self.web_pending {
@@ -5177,7 +6906,11 @@ impl GuiApp {
                                         "正在生成…".to_string()
                                     };
                                     if !self.pending_prompts.is_empty() {
-                                        txt.push_str(&format!(" · 队列 {} 条", self.pending_prompts.len()));
+                                        txt.push_str(&format!(
+                                            " · 队列 {} 条{}",
+                                            self.pending_prompts.len(),
+                                            if self.queue_paused { "（停止后暂停）" } else { "" }
+                                        ));
                                     }
                                     ui.label(RichText::new(txt).size(12.0).color(MUTED));
                                 } else {
@@ -5186,6 +6919,38 @@ impl GuiApp {
                                         || !self.shots.is_empty();
                                     if send_button(ui, can_send, false).clicked() && can_send {
                                         self.submit_input();
+                                    }
+                                    if self.waiting_ocr.is_some() {
+                                        ui.add_space(8.0);
+                                        let n_pending = self.shots.iter().filter(|s| s.ocr_pending).count();
+                                        ui.label(
+                                            RichText::new(format!("等待 {n_pending} 张图片识别完成…"))
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        if small_link(ui, "跳过识别，直接发送", WARN).clicked() {
+                                            self.skip_ocr_once = true;
+                                            self.send_pending_now();
+                                        }
+                                    } else if !self.pending_prompts.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new("队列已暂停").size(12.0).color(WARN));
+                                        ui.add_space(6.0);
+                                        if small_link(
+                                            ui,
+                                            &format!("继续发送（{} 条）", self.pending_prompts.len()),
+                                            ACCENT_HOVER,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.resume_queue();
+                                        }
+                                        ui.add_space(6.0);
+                                        if small_link(ui, "清空队列", DIM).clicked() {
+                                            self.queue_clear();
+                                            self.queue_paused = false;
+                                        }
                                     }
                                 }
                                 // 上下文用量环（WorkBuddy 同款交互，配色贴合当前主题）：点击上方弹出分类气泡
@@ -5205,7 +6970,7 @@ impl GuiApp {
                                     let resp = resp
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text(format!(
-                                            "已使用 {:.1}% · {} / {}",
+                                            "本次预计发送 {:.1}% · {} / {}（估算，点击看分项）",
                                             pct,
                                             fmt_tokens_wb(usage.used),
                                             fmt_tokens_wb(usage.limit)
@@ -5253,6 +7018,7 @@ impl GuiApp {
             return;
         };
         let can = !text.is_empty();
+        let pinned = self.chat_msgs.get(idx).map(|m| m.pinned).unwrap_or(false);
         let mut action: Option<&'static str> = None;
         let area = egui::Area::new(egui::Id::new("msg_ctx_menu"))
             .order(egui::Order::Foreground)
@@ -5270,6 +7036,9 @@ impl GuiApp {
                         }
                         if context_menu_item(ui, "引用", can) {
                             action = Some("引用");
+                        }
+                        if context_menu_item(ui, if pinned { "取消固定约束" } else { "固定为约束" }, true) {
+                            action = Some(if pinned { "取消固定" } else { "固定" });
                         }
                     });
             });
@@ -5304,6 +7073,14 @@ impl GuiApp {
                     let end = self.chat_input.chars().count();
                     set_composer_cursor(ctx, end);
                     self.toast("已引用到输入框", false);
+                }
+                "固定" | "取消固定" => {
+                    if let Some(m) = self.chat_msgs.get_mut(idx) {
+                        m.pinned = a == "固定";
+                        let on = m.pinned;
+                        self.toast(if on { "已固定为约束：预算不足时仍保留" } else { "已取消固定" }, false);
+                    }
+                    self.save_chat();
                 }
                 _ => {}
             }
@@ -5441,11 +7218,11 @@ impl GuiApp {
                         });
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("已使用").size(12.0).color(MUTED));
+                            ui.label(RichText::new("本次预计发送").size(12.0).color(MUTED));
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!(
-                                    "{} / {}",
+                                    "{} / {}（估算）",
                                     fmt_tokens_wb(usage.used),
                                     fmt_tokens_wb(usage.limit)
                                 ))
@@ -5489,6 +7266,26 @@ impl GuiApp {
                                 });
                             });
                             ui.add_space(4.0);
+                        }
+                        // P2：上次实际用量、附件占用、扣减项、省略范围与冲突/摘要边界分列
+                        let plan = &usage.plan;
+                        ui.add_space(6.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                        ui.painter().rect_filled(r, Rounding::same(0.0), LINE);
+                        ui.add_space(6.0);
+                        for (text, warn) in ctx_plan_lines(plan) {
+                            let gap = if text.starts_with('⚠') { 4.0 } else { 0.0 };
+                            if gap > 0.0 {
+                                ui.add_space(gap);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text)
+                                        .size(11.5)
+                                        .color(if warn { WARN } else { TEXT2 }),
+                                )
+                                .wrap(),
+                            );
                         }
                     });
                 pop_rect = frame.response.rect;
@@ -5643,7 +7440,9 @@ impl GuiApp {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let name = format!("shot-{stamp}.{ext}");
+        // 文件名带卡片编号：同一秒加入多张也不会互相覆盖
+        self.shot_seq += 1;
+        let name = format!("shot-{stamp}-{}.{ext}", self.shot_seq);
         let dest = dir.join(&name);
         if std::fs::copy(src, &dest).is_err() {
             self.toast("保存图片失败", true);
@@ -5664,15 +7463,8 @@ impl GuiApp {
             let img = egui::ColorImage::from_rgba_unmultiplied([s.w as usize, s.h as usize], &s.rgba);
             ctx.load_texture(name.clone(), img, egui::TextureOptions::LINEAR)
         });
-        let ocr_path = dest.to_string_lossy().to_string();
-        let results = self.ocr_results.clone();
-        thread::spawn(move || {
-            let text = crate::shot::ocr(Path::new(&ocr_path)).unwrap_or_default();
-            if let Ok(mut g) = results.lock() {
-                g.push((ocr_path.clone(), text));
-            }
-        });
         self.shots.push(ShotItem {
+            id: self.shot_seq,
             name: name.clone(),
             path: dest.to_string_lossy().to_string(),
             w,
@@ -5680,12 +7472,47 @@ impl GuiApp {
             tex,
             ocr: None,
             ocr_pending: true,
+            ocr_failed: None,
         });
+        self.spawn_ocr(self.shots.len() - 1);
         if screenshot {
             self.toast("截图已保存到 screenshots/ 并复制到剪贴板", false);
         } else {
             self.toast(&format!("已加入图片：{name}，正在识别文字"), false);
         }
+    }
+
+    /// 为第 i 张卡片起后台识别；结果按卡片编号送回
+    fn spawn_ocr(&mut self, i: usize) {
+        let Some(shot) = self.shots.get(i) else { return };
+        let (id, path) = (shot.id, shot.path.clone());
+        let results = self.ocr_results.clone();
+        let ocr: Arc<dyn Fn(&Path) -> OcrOutcome + Send + Sync> =
+            self.ocr_fn.clone().unwrap_or_else(|| Arc::new(Self::real_ocr_outcome));
+        thread::spawn(move || {
+            let outcome = ocr(Path::new(&path));
+            if let Ok(mut g) = results.lock() {
+                g.push((id, outcome));
+            }
+        });
+    }
+
+    /// 本机 Windows OCR（隔离候选不外发）
+    fn real_ocr_outcome(path: &Path) -> OcrOutcome {
+        match crate::shot::ocr_outcome(path) {
+            crate::shot::OcrResult::Text(t) => OcrOutcome::Text(t),
+            crate::shot::OcrResult::NoText => OcrOutcome::NoText,
+            crate::shot::OcrResult::Failed(e) => OcrOutcome::Failed(e),
+        }
+    }
+
+    /// 识别失败的卡片可以重试
+    fn retry_ocr(&mut self, i: usize) {
+        if let Some(s) = self.shots.get_mut(i) {
+            s.ocr_pending = true;
+            s.ocr_failed = None;
+        }
+        self.spawn_ocr(i);
     }
 
     /// 发送前把图片转成带 OCR 文字的普通附件
@@ -5695,14 +7522,17 @@ impl GuiApp {
         }
         let shots = std::mem::take(&mut self.shots);
         for s in shots {
-            let content = match s.ocr {
-                Some(t) if !t.trim().is_empty() => format!("（图片 OCR 文字）\n{}", t.trim()),
-                _ => "（图片，未识别出文字）".to_string(),
+            let content = if s.ocr_pending {
+                "（图片，没有等待文字识别）".to_string()
+            } else if let Some(e) = &s.ocr_failed {
+                format!("（图片，文字识别失败：{e}）")
+            } else {
+                match &s.ocr {
+                    Some(t) if !t.trim().is_empty() => format!("（图片 OCR 文字）\n{}", t.trim()),
+                    _ => "（图片，未识别出文字）".to_string(),
+                }
             };
-            self.attachments.push(Attach {
-                name: s.name,
-                content,
-            });
+            self.attachments.push(Attach { name: s.name, content, src: None });
         }
     }
 
@@ -5755,9 +7585,9 @@ impl GuiApp {
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 3.0;
-                            for (val, label, hint) in [("high", "High", "日常 / 代码"), ("xhigh", "XHigh", "复杂推理")] {
-                                let selected = (val == "xhigh" && cur == "xhigh") || (val == "high" && cur != "xhigh");
-                                let (r, resp) = ui.allocate_exact_size(vec2(150.0, 34.0), Sense::click());
+                            for (val, label, hint) in [("high", "High", "默认（与 XHigh 等效）")] {
+                                let selected = val == "high";
+                                let (r, resp) = ui.allocate_exact_size(vec2(240.0, 34.0), Sense::click());
                                 let p = ui.painter().clone();
                                 if selected || resp.hovered() {
                                     p.rect_filled(r, Rounding::same(8.0), Color32::from_rgb(0x3A, 0x3A, 0x42));
@@ -5786,7 +7616,7 @@ impl GuiApp {
                                     pick = Some(val);
                                 }
                             }
-                            ui.add_sized([150.0, 32.0], egui::Label::new(egui::RichText::new("接口传 off / none 也是低思考，仍可能消耗思考 token。").small().color(DIM)).wrap());
+                            ui.add_sized([240.0, 34.0], egui::Label::new(egui::RichText::new("实测后端仍会思考；High 与 XHigh 等效，暂合并显示，不提供关闭思考。").small().color(DIM)).wrap());
                         });
                     });
             });
@@ -5906,18 +7736,59 @@ impl GuiApp {
 }
 
 impl eframe::App for GuiApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.agent_shutdown_for_exit();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_shot(ctx);
         if let Ok(mut g) = self.ocr_results.lock() {
-            for (path, text) in g.drain(..) {
-                if let Some(s) = self.shots.iter_mut().find(|s| s.path == path) {
+            for (id, outcome) in g.drain(..) {
+                // 按卡片编号找回自己：已删除的卡片找不到，结果直接丢弃；
+                // 别的会话里的卡片（存在草稿里）也照样更新
+                let apply = |s: &mut ShotItem| {
                     s.ocr_pending = false;
-                    s.ocr = if text.trim().is_empty() { None } else { Some(text) };
+                    match outcome {
+                        OcrOutcome::Text(t) => {
+                            s.ocr_failed = None;
+                            s.ocr = if t.trim().is_empty() { None } else { Some(t) };
+                        }
+                        OcrOutcome::NoText => {
+                            s.ocr = None;
+                            s.ocr_failed = None;
+                        }
+                        OcrOutcome::Failed(e) => {
+                            s.ocr = None;
+                            s.ocr_failed = Some(e);
+                        }
+                    }
+                };
+                if let Some(s) = self.shots.iter_mut().find(|s| s.id == id) {
+                    apply(s);
+                } else if let Some(s) = self
+                    .drafts
+                    .values_mut()
+                    .find_map(|d| d.shots.iter_mut().find(|s| s.id == id))
+                {
+                    apply(s);
                 }
             }
         }
         if self.shots.iter().any(|s| s.ocr_pending) {
             ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        // 发送在等图片识别：识别都完成了（或等得太久）就把那条发出去
+        if let Some(t0) = self.waiting_ocr {
+            let pending = self.shots.iter().any(|s| s.ocr_pending);
+            if !pending || t0.elapsed() >= Duration::from_secs(OCR_WAIT_SECS) {
+                if pending {
+                    self.skip_ocr_once = true;
+                    self.toast(&format!("图片文字识别超过 {OCR_WAIT_SECS} 秒还没完成，不再等待"), true);
+                }
+                self.send_pending_now();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         }
         self.draw_shot_menu(ctx);
         self.draw_effort_menu(ctx);
@@ -5950,115 +7821,11 @@ impl eframe::App for GuiApp {
                     self.toast(&m, err);
                 }
                 Ev::Busy(b) => self.busy = b,
-                Ev::ChatDelta(seq, text, reasoning) => {
-                    if !self.chat_busy || seq != self.active_chat_seq {
-                        continue;
-                    }
-                    if let Some(last) = self.chat_msgs.last_mut() {
-                        if reasoning {
-                            last.reasoning.push_str(&text);
-                        } else {
-                            last.text.push_str(&text);
-                        }
-                        last.rev += 1;
-                    }
-                }
-                Ev::ChatProgress { seq, tps, tokens } => {
-                    if !self.chat_busy || seq != self.active_chat_seq {
-                        continue;
-                    }
-                    self.live_tps = tps;
-                    self.live_tokens = tokens;
-                }
-                Ev::ChatDone(seq, stats) => {
-                    if !self.chat_busy || seq != self.active_chat_seq {
-                        continue;
-                    }
-                    self.chat_busy = false;
-                    self.active_chat_seq = 0;
-                    self.live_tps = 0.0;
-                    if let Some(last) = self.chat_msgs.last_mut() {
-                        if !last.is_user {
-                            last.stats = Some(stats);
-                            last.sync_alt();
-                            last.rev += 1;
-                        }
-                    }
-                    self.save_chat();
-                    self.flush_queue();
-                }
-                Ev::ChatLoop(seq) => {
-                    if !self.chat_busy || seq != self.active_chat_seq {
-                        continue;
-                    }
-                    self.chat_busy = false;
-                    self.active_chat_seq = 0;
-                    self.live_tps = 0.0;
-                    let mut kept = false;
-                    if let Some(last) = self.chat_msgs.last_mut() {
-                        if !last.is_user {
-                            let clean = strip_repetition_tail(&last.text);
-                            let usable = clean.chars().filter(|c| !c.is_whitespace()).count() >= 8;
-                            if usable {
-                                last.text = clean;
-                                last.reasoning = strip_repetition_tail(&last.reasoning);
-                                last.stats = None;
-                                last.sync_alt();
-                                last.rev += 1;
-                                kept = true;
-                            } else {
-                                last.text.clear();
-                                last.reasoning.clear();
-                                last.error = false;
-                                last.stats = None;
-                                last.sync_alt();
-                                last.rev += 1;
-                            }
-                        }
-                    }
-                    if kept {
-                        self.toast("检测到重复输出，已截断重复部分", false);
-                        self.save_chat();
-                        self.flush_queue();
-                    } else if !self.chat_loop_retried {
-                        self.chat_loop_retried = true;
-                        let history = self.api_history();
-                        self.save_chat();
-                        self.toast("检测到重复输出，正在自动重试一次…", false);
-                        let params = ChatParams { presence_penalty: Some(2.0), ..ChatParams::default() };
-                        self.push_request_with(history, params);
-                    } else {
-                        if let Some(last) = self.chat_msgs.last_mut() {
-                            if !last.is_user {
-                                last.error = true;
-                                last.text = "检测到重复输出，已自动停止。请点击重试。".into();
-                                last.sync_alt();
-                                last.rev += 1;
-                            }
-                        }
-                        self.toast("检测到重复输出，已自动停止", true);
-                        self.save_chat();
-                        self.flush_queue();
-                    }
-                }
-                Ev::ChatError(seq, e) => {
-                    if !self.chat_busy || seq != self.active_chat_seq {
-                        continue;
-                    }
-                    self.chat_busy = false;
-                    self.active_chat_seq = 0;
-                    self.live_tps = 0.0;
-                    if let Some(last) = self.chat_msgs.last_mut() {
-                        last.error = true;
-                        last.text = e;
-                        last.sync_alt();
-                        last.rev += 1;
-                    } else {
-                        self.toast("对话请求失败", true);
-                    }
-                    self.save_chat();
-                    self.flush_queue();
-                }
+                Ev::ChatDelta(seq, text, reasoning) => self.on_chat_delta(seq, text, reasoning),
+                Ev::ChatProgress { seq, tps, tokens } => self.on_chat_progress(seq, tps, tokens),
+                Ev::ChatDone(seq, stats) => self.on_chat_done(seq, stats),
+                Ev::ChatLoop(seq) => self.on_chat_loop(seq),
+                Ev::ChatError(seq, e) => self.on_chat_error(seq, e),
                 Ev::WebSearchDone(seq, res, diag) => {
                     if !self.chat_busy || !self.web_pending || seq != self.active_chat_seq {
                         if let Some(sample) = diag {
@@ -6074,6 +7841,7 @@ impl eframe::App for GuiApp {
                                 m.attach.push(Attach {
                                     name: "联网搜索".into(),
                                     content: text,
+                                    src: None,
                                 });
                                 attached = true;
                             }
@@ -6122,8 +7890,10 @@ impl eframe::App for GuiApp {
                 }
             }
         }
+        self.agent_poll(ctx);
         // 进入对话页且模型未加载时，自动预热（触发加载），缩短首字等待
-        if self.tab == Tab::Chat && self.warmup_armed && !self.warming && !self.chat_busy {
+        // （隔离候选不预热：真模型加载很重，只能走 P3 的受控真测）
+        if self.tab == Tab::Chat && self.warmup_armed && !self.warming && !self.chat_busy && !crate::isolated_enabled() {
             let up = self.status.as_ref().map(|s| s.service_up).unwrap_or(false);
             let loaded = self.status.as_ref().map(|s| s.model_loaded).unwrap_or(false);
             if up && loaded {
@@ -6134,6 +7904,8 @@ impl eframe::App for GuiApp {
                 let _ = self.tx.send(Cmd::Warmup);
             }
         }
+
+        self.sync_ui_prefs();
 
         // 自动化冒烟测试驱动
         if self.qa.is_some() {
@@ -6367,7 +8139,8 @@ fn key_row(ui: &mut egui::Ui, keys: &[&str], desc: &str) {
     let total = widths.iter().sum::<f32>()
         + (keys.len().saturating_sub(1) as f32) * (plus_w + gap * 2.0);
     ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(170.0, 26.0), Sense::hover());
+        let (r, kresp) = ui.allocate_exact_size(vec2(170.0, 26.0), Sense::click());
+        copy_menu(&kresp, keys.join(" + "));
         let p = ui.painter().clone();
         let cy = r.center().y;
         let mut x = r.right() - total;
@@ -6389,15 +8162,31 @@ fn key_row(ui: &mut egui::Ui, keys: &[&str], desc: &str) {
             }
         }
         let _ = ui.allocate_exact_size(vec2(16.0, 26.0), Sense::hover());
-        ui.label(RichText::new(desc).size(12.5).color(TEXT2));
+        copyable_label(ui, desc, RichText::new(desc).size(12.5).color(TEXT2));
     });
     ui.add_space(2.0);
 }
 
-fn card_title(ui: &mut egui::Ui, title: &str, right: &str) {    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(15.0).color(TEXT).family(bold()));
+fn copy_menu(resp: &egui::Response, text: String) {
+    resp.context_menu(|ui| {
+        if ui.button("复制").clicked() {
+            ui.ctx().copy_text(text.clone());
+            ui.close_menu();
+        }
+    });
+}
+
+fn copyable_label(ui: &mut egui::Ui, text: &str, rt: RichText) -> egui::Response {
+    let resp = ui.add(egui::Label::new(rt).sense(egui::Sense::click()));
+    copy_menu(&resp, text.to_string());
+    resp
+}
+
+fn card_title(ui: &mut egui::Ui, title: &str, right: &str) {
+    ui.horizontal(|ui| {
+        copyable_label(ui, title, RichText::new(title).size(15.0).color(TEXT).family(bold()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(right).size(11.5).color(DIM));
+            copyable_label(ui, right, RichText::new(right).size(11.5).color(DIM));
         });
     });
 }
@@ -6406,7 +8195,7 @@ fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(vec2(76.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new(label).size(13.0).color(MUTED));
+            copyable_label(ui, label, RichText::new(label).size(13.0).color(MUTED));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = add(ui);
@@ -6418,13 +8207,21 @@ fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -
 /// 消息区顶部渐隐遮罩：分 10 段叠加 BG 色，顶部最不透明、向下快速消散
 fn segmented(ui: &mut egui::Ui, id: &str, options: &[&str], current: &mut String) -> bool {
     let h = 30.0;
-    let widths: Vec<f32> = options
+    let mut widths: Vec<f32> = options
         .iter()
         .map(|o| {
             let c = o.chars().count() as f32;
             (c * 7.6 + 26.0).max(56.0)
         })
         .collect();
+    let raw_total: f32 = widths.iter().sum();
+    let avail = ui.available_width();
+    if raw_total > avail && avail > 1.0 {
+        let scale = (avail / raw_total).max(0.55);
+        for w in &mut widths {
+            *w = (*w * scale).max(38.0);
+        }
+    }
     let total: f32 = widths.iter().sum();
     let (rect, _) = ui.allocate_exact_size(vec2(total, h), Sense::hover());
     let p = ui.painter().clone();
@@ -6437,6 +8234,7 @@ fn segmented(ui: &mut egui::Ui, id: &str, options: &[&str], current: &mut String
         let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, h));
         x += w;
         let resp = ui.interact(r, egui::Id::new((id, i)), Sense::click());
+        copy_menu(&resp, (*opt).to_string());
         let active = current.as_str() == *opt;
         let inner = r.shrink(2.5);
         if active {
@@ -6761,6 +8559,8 @@ fn msg_key(m: &ChatMsg, width: f32, streaming: bool, editing: bool) -> u64 {
     mix(m.text.len() as u64);
     mix(m.reasoning.len() as u64);
     mix((m.show_reasoning as u64) | ((streaming as u64) << 1) | ((m.error as u64) << 2) | ((m.is_user as u64) << 3) | ((m.stats.is_some() as u64) << 4) | ((editing as u64) << 5));
+    mix(m.stats.as_ref().map(|s| s.end.code()).unwrap_or(255) as u64);
+    mix(m.stats.as_ref().map(|s| s.note.len()).unwrap_or(0) as u64);
     mix(m.alts.len() as u64);
     mix(m.alt_idx as u64);
     mix(m.attach.len() as u64);
@@ -6780,12 +8580,95 @@ fn estimate_text_height(text: &str, width: f32, size: f32, lh: f32) -> f32 {
     lines * lh + 4.0
 }
 
+/// 一轮的终态提示文字与颜色；正常完成和请求失败（已有红字）不提示
+fn end_notice(m: &ChatMsg) -> Option<(String, Color32)> {
+    let s = m.stats.as_ref()?;
+    let nothing = m.text.trim().is_empty() && m.reasoning.trim().is_empty();
+    let note = |fallback: &str| {
+        let n = s.note.trim();
+        let text = if n.is_empty() { fallback } else { n };
+        text.chars().take(160).collect::<String>().replace('\n', " ")
+    };
+    Some(match s.end {
+        TurnEnd::Cancelled => {
+            if nothing {
+                ("⏹ 已停止（没有收到内容）".to_string(), MUTED)
+            } else {
+                ("⏹ 已停止，以上是不完整的内容".to_string(), MUTED)
+            }
+        }
+        TurnEnd::Empty => (
+            "⚠ 空回答：模型没有给出正文（只有思考或空白）。问题已保留，可以直接重试".to_string(),
+            WARN,
+        ),
+        TurnEnd::ToolCall => (
+            "⚙ 以上是模型提出的工具调用，控制台没有执行。可以自己处理，或告诉模型换一种方式回答".to_string(),
+            ACCENT,
+        ),
+        TurnEnd::Truncated => ("✂ 达到输出上限，以上是不完整的内容。可以调大输出长度后重试".to_string(), WARN),
+        TurnEnd::Broken => (format!("⚠ 连接中断，以上是不完整的内容（{}）", note("连接在结束标记之前断开")), WARN),
+        TurnEnd::ParseError => (format!("⚠ 收到无法解析的内容，回答可能不完整：{}", note("")), WARN),
+        TurnEnd::ServerError => (format!("⚠ 服务端错误：{}", note("未知错误")), ERR),
+        TurnEnd::TimedOut => (format!("⏱ 无进展超时：{}，已停止等待", note("长时间没有新内容")), WARN),
+        TurnEnd::LoopCut => ("✂ 检测到重复输出，已截掉重复部分".to_string(), WARN),
+        TurnEnd::Completed | TurnEnd::Failed => return None,
+    })
+}
+
+/// 统计行：里程碑从点击发送起算；无正文时“首可见正文”留空；token 只认服务端 usage
+fn stats_line(s: &ChatStats) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut any_milestone = false;
+    fn add(parts: &mut Vec<String>, any: &mut bool, name: &str, v: Option<u64>) {
+        if let Some(ms) = v {
+            *any = true;
+            parts.push(format!("{name} {ms} ms"));
+        }
+    }
+    add(&mut parts, &mut any_milestone, "排队", s.queued_ms);
+    add(&mut parts, &mut any_milestone, "准备", s.prepared_ms);
+    add(&mut parts, &mut any_milestone, "首片段", s.first_delta_ms);
+    if s.first_visible_ms.is_some() || s.first_delta_ms.is_some() {
+        any_milestone = true;
+        parts.push(match s.first_visible_ms {
+            Some(ms) => format!("首可见正文 {ms} ms"),
+            None => "首可见正文 —（无正文）".to_string(),
+        });
+    }
+    add(&mut parts, &mut any_milestone, "首次工具", s.first_tool_ms);
+    add(&mut parts, &mut any_milestone, "结束", s.end_ms);
+    add(&mut parts, &mut any_milestone, "取消生效", s.cancel_ms);
+    if !any_milestone {
+        // 旧会话没有里程碑列：沿用旧值，但不伪造缺失阶段
+        parts.push(format!("首片段 {} ms", s.ttft_ms));
+        parts.push(format!("总耗时 {} ms", s.total_ms));
+    }
+    if s.usage_reported || s.prompt_tokens > 0 || s.completion_tokens > 0 {
+        parts.push(format!(
+            "输入 {} tokens · 输出 {} tokens（服务端用量）",
+            s.prompt_tokens, s.completion_tokens
+        ));
+    } else {
+        parts.push("服务端未报告 token 用量".to_string());
+    }
+    parts.join(" · ")
+}
+
 fn estimate_msg_height(m: &ChatMsg, width: f32) -> f32 {
     if m.is_user {
         let inner = width * 0.72 - 32.0;
-        return 60.0 + estimate_text_height(&m.text, inner.max(80.0), 14.0, 23.0) + m.attach.len() as f32 * 18.0;
+        return 60.0
+            + estimate_text_height(&m.text, inner.max(80.0), 14.0, 23.0)
+            + m.attach.len() as f32 * 18.0
+            + if m.pinned { 18.0 } else { 0.0 };
     }
     let mut h = 50.0;
+    if m.pinned {
+        h += 20.0;
+    }
+    if m.stats.is_some() {
+        h += 20.0;
+    }
     if !m.reasoning.is_empty() {
         h += 30.0;
         if m.show_reasoning {
@@ -6794,6 +8677,10 @@ fn estimate_msg_height(m: &ChatMsg, width: f32) -> f32 {
     }
     if !m.text.is_empty() {
         h += estimate_text_height(&m.text, width, 14.5, 24.0) * 1.08;
+    }
+    // 终态提示占一行（窄窗口里折行的高度由实际测量修正）
+    if end_notice(m).is_some() {
+        h += 22.0;
     }
     h + 62.0 + m.attach.len() as f32 * 18.0
 }
@@ -6839,6 +8726,14 @@ fn chat_message(
                         )
                         .wrap(),
                     );
+                    if m.pinned {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("📌 已固定为约束")
+                                .size(11.0)
+                                .color(ACCENT_HOVER),
+                        );
+                    }
                     for a in &m.attach {
                         ui.add_space(5.0);
                         ui.label(
@@ -6884,6 +8779,27 @@ fn chat_message(
         }
     } else {
         render_markdown(ui, &m.text, if m.error { ERR } else { TEXT }, streaming, act);
+    }
+
+    if m.pinned {
+        ui.add_space(4.0);
+        ui.label(RichText::new("📌 已固定为约束").size(11.0).color(ACCENT_HOVER));
+    }
+
+    // 终态提示：让用户一眼看出这一轮不是正常完成
+    if !streaming && !m.error {
+        if let Some(label) = end_notice(m) {
+            ui.add_space(4.0);
+            ui.label(RichText::new(label.0).size(12.5).color(label.1));
+        }
+    }
+
+    // P2-06：分里程碑用时与真实 usage 分列；没发生的阶段不显示 0 或总耗时
+    if !streaming && !m.error {
+        if let Some(st) = &m.stats {
+            ui.add_space(3.0);
+            ui.label(RichText::new(stats_line(st)).size(11.0).color(DIM));
+        }
     }
 
     if !streaming && m.error {
@@ -7659,7 +9575,7 @@ fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, act: &mut MsgAction) {
     ui.add_space(6.0);
 }
 
-/// 圆形发送按钮（向上箭头）
+/// 圆形发送按钮（Codex 风格向上箭头）
 fn send_button(ui: &mut egui::Ui, enabled: bool, busy: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
@@ -7760,9 +9676,8 @@ fn log_row(ui: &mut egui::Ui, e: &LogEntry, width: f32, show_time: bool) {
 }
 
 fn short_path(p: &str) -> String {
-    let pl = p.to_ascii_lowercase();
-    let pref = "d:\\qwen4-deploy\\";
-    if pl.starts_with(pref) {
+    let pref = format!("{}\\", crate::install_dir().to_string_lossy()).to_ascii_lowercase();
+    if p.to_ascii_lowercase().starts_with(&pref) && p.is_char_boundary(pref.len()) {
         p[pref.len()..].to_string()
     } else {
         p.to_string()
@@ -7877,6 +9792,37 @@ fn degrade_context(old: &str) -> Option<&'static str> {
         "128k" => Some("64k"),
         "64k" | "4k" => None,
         _ => Some("128k"),
+    }
+}
+
+fn mention_candidate(
+    ws_canon: &std::path::Path,
+    workspace: &std::path::Path,
+    tok: &str,
+) -> Option<std::path::PathBuf> {
+    let canon = std::fs::canonicalize(workspace.join(tok)).ok()?;
+    (canon.starts_with(ws_canon) && canon.is_file()).then_some(canon)
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::mention_candidate;
+
+    #[test]
+    fn mentions_stay_inside_workspace() {
+        let base = std::env::temp_dir().join(format!("qwen4-mention-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "ok").unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        assert!(mention_candidate(&canon_ws, &ws, "note.txt").is_some());
+        assert!(mention_candidate(&canon_ws, &ws, "../outside.txt").is_none());
+        let abs = outside.to_string_lossy().to_string();
+        assert!(mention_candidate(&canon_ws, &ws, &abs).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
@@ -8207,7 +10153,7 @@ fn set_dark_title_bar() -> bool {
     extern "system" {
         fn DwmSetWindowAttribute(hwnd: *mut core::ffi::c_void, attr: u32, pv: *const core::ffi::c_void, cb: u32) -> i32;
     }
-    let title: Vec<u16> = OsStr::new("Qwen4 本地模型服务").encode_wide().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = OsStr::new(crate::window_title()).encode_wide().chain(std::iter::once(0)).collect();
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if hwnd.is_null() {
@@ -8332,8 +10278,12 @@ impl GuiApp {
     }
 
     fn seed_demo(&mut self, flags: &str) {
-        let ws1 = crate::install_dir().to_string_lossy().into_owned();
-        let ws2 = r"workspaces\demo".to_string();
+        // 隔离候选的演示会话只用 home 内的合成工作区，不指向部署根目录或个人目录
+        let ws1 = crate::default_workspace();
+        let ws2 = match crate::isolated_home() {
+            Some(h) => h.join("workspace2").to_string_lossy().to_string(),
+            None => crate::install_dir().join("workspace-demo").to_string_lossy().to_string(),
+        };
         let now = now_secs();
         let reasoning = "用户想要看到 Markdown 渲染效果。回答应该覆盖：标题、粗体与行内代码混排、带语法高亮的代码块、参数对照表、分隔线以及列表。先给出结构，再检查表格列宽与代码块横向滚动。";
         let answer = r##"## 渲染效果演示
@@ -8405,6 +10355,9 @@ def load_config(path="qwen4ctl.conf"):
             prompt_tokens: 128,
             completion_tokens: 862,
             cancelled: false,
+        end: TurnEnd::Completed,
+        note: String::new(),
+            ..Default::default()
         });
         a.alts.push(Alt {
             text: answer.into(),
@@ -8422,6 +10375,9 @@ def load_config(path="qwen4ctl.conf"):
                 prompt_tokens: 128,
                 completion_tokens: 88,
                 cancelled: false,
+            end: TurnEnd::Completed,
+            note: String::new(),
+                ..Default::default()
             }),
         });
         a.alt_idx = 0;
@@ -8430,17 +10386,21 @@ def load_config(path="qwen4ctl.conf"):
             "再附上配置文件并确认参数。".into(),
             vec![Attach {
                 name: "qwen4ctl.conf".into(),
-                content: "port=8080\ncontext=256k\nmode=balanced\n".into(),
+                content: "port=18080\ncontext=300k\nmode=exact\n".into(),
+                src: None,
             }],
         ));
         let mut a2 = ChatMsg::assistant();
-        a2.text = "已读取 `qwen4ctl.conf`：端口 8080、256K 上下文、balanced 路由，均为当前推荐值。".into();
+        a2.text = "已读取 `qwen4ctl.conf`：端口 18080、300K 上下文、exact 路由，均为当前推荐值。".into();
         a2.stats = Some(ChatStats {
             ttft_ms: 760,
             total_ms: 2140,
             prompt_tokens: 180,
             completion_tokens: 42,
             cancelled: false,
+        end: TurnEnd::Completed,
+        note: String::new(),
+            ..Default::default()
         });
         msgs.push(a2);
         let params = ChatParams {
@@ -8499,6 +10459,9 @@ def load_config(path="qwen4ctl.conf"):
                 prompt_tokens: 64,
                 completion_tokens: 28 + i,
                 cancelled: false,
+            end: TurnEnd::Completed,
+            note: String::new(),
+                ..Default::default()
             });
             long_msgs.push(m);
         }
@@ -8529,7 +10492,8 @@ def load_config(path="qwen4ctl.conf"):
         if flags.split(['+', ',']).any(|f| f == "attach") {
             self.attachments = vec![Attach {
                 name: "qwen4ctl.conf".into(),
-                content: "port=8080\ncontext=256k\nmode=balanced\n".into(),
+                content: "port=18080\ncontext=300k\nmode=exact\n".into(),
+                src: None,
             }];
             self.chat_input = "帮我检查一下 @pick".into();
             self.focus_composer = true;
@@ -8588,6 +10552,28 @@ def load_config(path="qwen4ctl.conf"):
         run.phase = 1;
         run.step_t0 = Instant::now();
         ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    /// 界面偏好单独存在 qwen4ctl.ui.json：第一次拿到设置时读入，之后值一变就保存。不经过服务控制。
+    fn sync_ui_prefs(&mut self) {
+        let path = self.settings.ui_prefs.clone();
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let snap = (self.sidebar_collapsed, self.composer_edit_h.round().clamp(0.0, u32::MAX as f32) as u32);
+        if !self.ui_prefs_ready {
+            self.ui_prefs_ready = true;
+            if let Some(p) = crate::uiprefs::UiPrefs::load(&path) {
+                self.sidebar_collapsed = p.sidebar_collapsed;
+                self.composer_edit_h = p.composer_h;
+            }
+            self.ui_prefs_saved = (self.sidebar_collapsed, self.composer_edit_h.round().clamp(0.0, u32::MAX as f32) as u32);
+            return;
+        }
+        if snap != self.ui_prefs_saved {
+            self.ui_prefs_saved = snap;
+            let _ = crate::uiprefs::UiPrefs { sidebar_collapsed: self.sidebar_collapsed, composer_h: self.composer_edit_h }.save(&path);
+        }
     }
 
     fn qa_poll(&mut self, ctx: &egui::Context) {
@@ -8942,6 +10928,18 @@ def load_config(path="qwen4ctl.conf"):
             }
             self.qa = Some(run);
             ctx.request_repaint();
+            return;
+        }
+        if run.script.starts_with("p1") {
+            self.qa_p1_poll(ctx, &mut run);
+            return;
+        }
+        if run.script.starts_with("p2") {
+            self.qa_p2_poll(ctx, &mut run);
+            return;
+        }
+        if run.script.starts_with("p3") || run.script.starts_with("p4") || run.script.starts_with("p5") {
+            self.qa_agent_poll(ctx, &mut run);
             return;
         }
         let elapsed = run.step_t0.elapsed();
@@ -9399,17 +11397,17 @@ pub fn selftest() -> bool {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     let mut msgs = vec![
-        ChatMsg::user("你好\n世界".into(), vec![Attach { name: "note.txt".into(), content: "行1\n行2\t尾".into() }]),
+        ChatMsg::user("你好\n世界".into(), vec![Attach { name: "note.txt".into(), content: "行1\n行2\t尾".into(), src: None }]),
         ChatMsg::assistant(),
     ];
     msgs[1].text = "回答正文".into();
     msgs[1].reasoning = "思考内容".into();
-    msgs[1].stats = Some(ChatStats { ttft_ms: 100, total_ms: 900, prompt_tokens: 12, completion_tokens: 34, cancelled: false });
+    msgs[1].stats = Some(ChatStats { ttft_ms: 100, total_ms: 900, prompt_tokens: 12, completion_tokens: 34, cancelled: false, end: TurnEnd::Completed, note: String::new(), ..Default::default() });
     msgs[1].alts.push(Alt { text: "回答正文".into(), reasoning: "思考内容".into(), error: false, stats: None });
     msgs[1].alts.push(Alt { text: "候选B".into(), reasoning: "思考内容".into(), error: false, stats: None });
     msgs[1].select_alt(1);
     let params = ChatParams { temperature: 0.8, top_p: Some(0.92), top_k: Some(24), presence_penalty: Some(1.25), budget: 2048 };
-    write_conv(&dir, 1, "测试会话A", r"examples/qwen4-deploy", 100, "high", 8192, "系统提示", &params, &msgs);
+    write_conv(&dir, 1, "测试会话A", r"C:/demo/qwen4", 100, "high", 8192, "系统提示", &params, &msgs);
     write_conv(&dir, 2, "测试会话B", r"D:/work/demo", 200, "xhigh", 4096, "", &ChatParams::default(), &msgs);
     let list = list_convs(&dir);
     check("list_convs count == 2", list.len() == 2);
@@ -9418,7 +11416,7 @@ pub fn selftest() -> bool {
     check(
         "read_conv header fields",
         d.as_ref()
-            .map(|x| x.title == "测试会话A" && x.workspace == r"examples/qwen4-deploy" && x.effort == "high" && x.max_tokens == 8192 && x.system == "系统提示")
+            .map(|x| x.title == "测试会话A" && x.workspace == r"C:/demo/qwen4" && x.effort == "high" && x.max_tokens == 8192 && x.system == "系统提示")
             .unwrap_or(false),
     );
     check(
@@ -9455,7 +11453,7 @@ pub fn selftest() -> bool {
         {
             let mut sm = ChatMsg::assistant();
             sm.text = "统计往返".into();
-            sm.stats = Some(ChatStats { ttft_ms: 321, total_ms: 4321, prompt_tokens: 120, completion_tokens: 34, cancelled: true });
+            sm.stats = Some(ChatStats { ttft_ms: 321, total_ms: 4321, prompt_tokens: 120, completion_tokens: 34, cancelled: true, end: TurnEnd::Cancelled, note: String::new(), ..Default::default() });
             write_conv(&dir, 9, "统计", r"D:/x", 300, "high", 4096, "", &ChatParams::default(), &[sm]);
             read_conv(&dir, 9)
                 .map(|x| {
@@ -9549,14 +11547,14 @@ pub fn selftest() -> bool {
     check("legacy history parsed", lm.len() == 3 && lm[0].is_user && lm[1].reasoning == "旧思考" && lm[2].error);
 
     // 7) 附件注入内容
-    let um = ChatMsg::user("看看文件".into(), vec![Attach { name: "a.txt".into(), content: "SECRET-42".into() }]);
+    let um = ChatMsg::user("看看文件".into(), vec![Attach { name: "a.txt".into(), content: "SECRET-42".into(), src: None }]);
     let uc = user_content(&um);
     check("user_content embeds attachments", uc.contains("<file name=\"a.txt\">") && uc.contains("SECRET-42") && uc.contains("</file>"));
     let plain = ChatMsg::user("纯文本".into(), vec![]);
     check("user_content plain unchanged", user_content(&plain) == "纯文本");
 
     // 8) 解析辅助函数
-    check("short_ws", short_ws(r"examples/qwen4-deploy") == "qwen4-deploy" && short_ws(r"examples\qwen4-deploy\") == "qwen4-deploy");
+    check("short_ws", short_ws(r"C:/demo/qwen4-demo") == "qwen4-demo" && short_ws(r"C:\demo\qwen4-demo\") == "qwen4-demo");
     check("fmt_ts epoch known value", fmt_ts(1767225600) == "01-01 08:00" && fmt_ts(0).is_empty());
     let am = active_mention("帮我看看 @pick");
     check("active_mention detects trailing token", am.as_ref().map(|(i, q)| "帮我看看 @pick"[*i..].starts_with("@pick") && q == "pick").unwrap_or(false));
@@ -9688,6 +11686,174 @@ pub fn selftest() -> bool {
         md.contains("# 标题") && md.contains("## 用户") && md.contains("你好\n世界") && md.contains("## Qwen4") && md.contains("候选B"),
     );
 
+    // 11) P2：上下文共用清单、统计列、固定项、里程碑与档位
+    check(
+        "parse_ctx_limit handles k/m/plain",
+        parse_ctx_limit("300k") == Some(300 * 1024)
+            && parse_ctx_limit("1m") == Some(1024 * 1024)
+            && parse_ctx_limit("65536") == Some(65536)
+            && parse_ctx_limit("").is_none(),
+    );
+    check(
+        "stats extended columns roundtrip",
+        {
+            let st = ChatStats {
+                ttft_ms: 11,
+                total_ms: 99,
+                prompt_tokens: 7,
+                completion_tokens: 5,
+                cancelled: false,
+                end: TurnEnd::Completed,
+                note: String::new(),
+                queued_ms: Some(2),
+                prepared_ms: Some(4),
+                first_delta_ms: Some(20),
+                first_visible_ms: None,
+                first_tool_ms: None,
+                end_ms: Some(99),
+                cancel_ms: None,
+                usage_reported: true,
+            };
+            let f = stats_field(&Some(st.clone())).unwrap();
+            let back = parse_stats_field(Some(&f)).unwrap();
+            back == st && back.first_visible_ms.is_none() && back.first_tool_ms.is_none()
+        },
+    );
+    check(
+        "stats legacy 5/6 columns still parse",
+        parse_stats_field(Some("10,20,3,4,1")).map(|s| s.end == TurnEnd::Cancelled && s.cancelled).unwrap_or(false)
+            && parse_stats_field(Some("10,20,3,4,0,3")).map(|s| s.end == TurnEnd::ToolCall).unwrap_or(false)
+            && parse_stats_field(Some("bad")).is_none(),
+    );
+    check(
+        "pinned flag persists",
+        {
+            let mut pm = ChatMsg::user("固定约束：只用中文".into(), vec![]);
+            pm.pinned = true;
+            let mut am = ChatMsg::assistant();
+            am.text = "好的".into();
+            write_conv(&dir, 13, "固定", r"D:/x", 500, "high", 4096, "", &ChatParams::default(), &[pm, am]);
+            read_conv(&dir, 13).map(|x| x.msgs.len() == 2 && x.msgs[0].pinned && !x.msgs[1].pinned).unwrap_or(false)
+        },
+    );
+    check(
+        "default system prompt matches plan and body",
+        {
+            let plan = plan_context(&[ChatMsg::user("hi".into(), vec![])], None, "", 10_000, 256);
+            let sys_t = estimate_tokens(GUI_DEFAULT_ANSWER_LANGUAGE) + CTX_MSG_OVERHEAD;
+            let body0 = build_chat_body(&[("user".into(), "hi".into())], "high", "", 256, &ChatParams::default());
+            plan.system_tokens == sys_t && body0.contains(GUI_DEFAULT_ANSWER_LANGUAGE) && plan.effective_limit == 10_000
+        },
+    );
+    check(
+        "plan keeps pinned + recent rounds and records omitted range",
+        {
+            let mut list: Vec<ChatMsg> = Vec::new();
+            let mut seed: u64 = 0x1234_5678;
+            let mut noisy = |n: usize| -> String {
+                (0..n)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                        (b'a' + ((seed >> 16) % 26) as u8) as char
+                    })
+                    .collect()
+            };
+            for r in 1..=5 {
+                let mut u = ChatMsg::user(format!("第{r}轮 {}", noisy(400)), vec![]);
+                if r == 1 {
+                    u.pinned = true;
+                }
+                let mut a = ChatMsg::assistant();
+                a.text = format!("答{r} {}", noisy(400));
+                a.reasoning = format!("推理草稿{r}");
+                list.push(u);
+                list.push(a);
+            }
+            let plan = plan_context(&list, None, "", 1300, 0);
+            let has = |needle: &str| plan.history.iter().any(|(_, t)| t.contains(needle));
+            has("第1轮") && has("第5轮") && has("第4轮") && has("第3轮")
+                && !has("第2轮") && !plan.history.iter().any(|(_, t)| t.contains("推理草稿"))
+                && plan.omitted_rounds == 1 && plan.omitted == vec![(2, 2)]
+                && plan.conflict.is_none() && !plan.over_budget
+        },
+    );
+    check(
+        "plan keeps tool round as complete round",
+        {
+            let mut list: Vec<ChatMsg> = Vec::new();
+            for r in 1..=5 {
+                let u = ChatMsg::user(format!("轮{r} {}", "a".repeat(400)), vec![]);
+                let mut a = ChatMsg::assistant();
+                a.text = format!("答{r} {}", "b".repeat(300));
+                if r == 2 {
+                    a.stats = Some(ChatStats { end: TurnEnd::ToolCall, ..Default::default() });
+                }
+                list.push(u);
+                list.push(a);
+            }
+            let plan = plan_context(&list, None, "", 1000, 0);
+            let has = |needle: &str| plan.history.iter().any(|(_, t)| t.contains(needle));
+            has("轮2") && has("答2") && has("轮5")
+        },
+    );
+    check(
+        "plan reports conflict instead of silent truncation",
+        {
+            let list = vec![ChatMsg::user(format!("当前问题 {}", "x".repeat(4000)), vec![])];
+            let plan = plan_context(&list, None, "", 500, 0);
+            plan.over_budget && plan.conflict.is_some()
+        },
+    );
+    check(
+        "plan counts draft and attachments as current round",
+        {
+            let old = vec![ChatMsg::user("旧问题".into(), vec![])];
+            let att = vec![Attach { name: "a.txt".into(), content: "附件内容".repeat(30), src: None }];
+            let plan = plan_context(&old, Some(("草稿问题", &att)), "", 10_000, 256);
+            let last = plan.history.last().cloned().unwrap_or_default();
+            plan.attachment_tokens > 0
+                && last.1.contains("草稿问题")
+                && last.1.contains("<file name=\"a.txt\">")
+                && plan.attachment_tokens.min(plan.history_tokens) <= plan.history_tokens
+        },
+    );
+    check(
+        "stats_line omits zero/fake metrics and unusable tokens",
+        {
+            let st = ChatStats {
+                ttft_ms: 0,
+                total_ms: 500,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cancelled: false,
+                end: TurnEnd::Empty,
+                note: String::new(),
+                queued_ms: Some(3),
+                prepared_ms: Some(5),
+                first_delta_ms: Some(40),
+                first_visible_ms: None,
+                first_tool_ms: None,
+                end_ms: Some(500),
+                cancel_ms: None,
+                usage_reported: false,
+            };
+            let line = stats_line(&st);
+            line.contains("排队 3 ms")
+                && line.contains("首可见正文 —（无正文）")
+                && !line.contains("首可见正文 0 ms")
+                && !line.contains("首次工具")
+                && line.contains("未报告 token")
+        },
+    );
+    check(
+        "ms_since uses monotonic delta",
+        {
+            let t0 = Instant::now();
+            ms_since(t0, t0 + Duration::from_millis(120)) == 120
+                && ms_since(t0 + Duration::from_millis(120), t0) == 0
+        },
+    );
+
     for (name, passed) in crate::websearch::selftest() {
         check(name, passed);
     }
@@ -9748,7 +11914,7 @@ pub fn launch(cfg: Config) {
             .with_inner_size(win_size)
             .with_position(win_pos)
             .with_min_inner_size([1020.0, 720.0])
-            .with_title("Qwen4 本地模型服务")
+            .with_title(crate::window_title())
             .with_icon(egui::IconData {
                 rgba: ICON_RGBA.to_vec(),
                 width: 64,
@@ -9758,7 +11924,7 @@ pub fn launch(cfg: Config) {
         ..Default::default()
     };
     let _ = eframe::run_native(
-        "Qwen4 本地模型服务",
+        crate::window_title(),
         options,
         Box::new(move |cc| Ok(Box::new(GuiApp::new(cc, cfg)))),
     );

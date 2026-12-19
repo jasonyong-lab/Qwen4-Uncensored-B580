@@ -28,5 +28,5 @@ try {
     Invoke-PackStep @($tool,'gguf','--shard1',$model,'--out',$dense)
     Invoke-PackStep @($tool,'pack','--pack',$base,'--out',$split)
     Invoke-PackStep @($tool,'dense','--pack',$split,'--shard1',$model)
-    Invoke-PackStep @('strata/scripts/qwen4_mtp_rt.py','--gguf',$model,'--out',$mtp,'--no-gemma-prefc','--native-experts')
+    Invoke-PackStep @('strata/scripts/qwen4_mtp_rt.py','--gguf',$model,'--out',$mtp,'--no-gemma-prefc')
 } finally { Pop-Location }

@@ -127,7 +127,10 @@ class Gguf:
         nbytes = (ne0 // blk * bb) * rows
         with open(self.path, "rb") as f:
             f.seek(self.data_start + t["off"])
-            return t, np.frombuffer(f.read(nbytes), dtype=np.uint8)
+            raw = f.read(nbytes)
+            if len(raw) != nbytes:
+                raise EOFError(f"{name}: short read")
+            return t, np.frombuffer(raw, dtype=np.uint8)
 
     def f32(self, name, plus_one=False):
         t, raw = self.raw(name)

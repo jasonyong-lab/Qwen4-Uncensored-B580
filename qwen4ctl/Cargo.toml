@@ -9,6 +9,12 @@ description = "Qwen4 local LLM service manager (native Rust GUI + CLI) for Windo
 eframe = { version = "0.29.1", default-features = false, features = ["glow", "default_fonts"] }
 # 截图：PNG 读写（仅 png 特性，不引入 jpeg/webp 等编码器）
 image = { version = "0.25", default-features = false, features = ["png"] }
+# ACP（OpenCode Agent Client Protocol）JSON-RPC 帧编解码；只用于 Agent 会话，普通聊天不依赖
+serde_json = "1.0"
+
+# 本地补丁：egui-winit 0.29.1 回移上游 PR #7967，修复 Windows 输入法组字时退格误删输入框文字
+[patch.crates-io]
+egui-winit = { path = "vendor/egui-winit" }
 
 [profile.release]
 opt-level = "s"

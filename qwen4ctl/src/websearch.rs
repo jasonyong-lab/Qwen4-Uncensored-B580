@@ -33,6 +33,11 @@ pub fn search(query: &str, cancel: &AtomicBool) -> Result<String, String> {
 
 /// Count only fully parsed RSS entries. None means parsing was not reached.
 pub(crate) fn search_observed(query: &str, cancel: &AtomicBool) -> (Result<String, String>, Option<u8>) {
+    // 隔离候选不联网：网页搜索在这里整体关闭
+    if crate::isolated_enabled() {
+        let _ = (query, cancel);
+        return (Err("隔离候选已禁用联网搜索".to_string()), None);
+    }
     let mut result_count = None;
     let res = search_with_observed(query, cancel, |url, flag| curl_text(url, 20, flag), ask_model, &mut result_count);
     (res, result_count)
