@@ -65,7 +65,7 @@ Invoke-RestMethod http://127.0.0.1:18080/health
 
 ## 6. 使用 Rust 控制台 qwen4ctl
 
-预编译的 `qwen4ctl.exe` 将在两天内通过 GitHub Release 发布，不想自己编译的可以等 Release 版。`qwen4ctl.exe` 是原生 Rust 应用，两种用法：双击打开桌面窗口，或在 PowerShell 里用命令行。配置文件是 exe 同目录的 `qwen4ctl.conf`（setup.ps1 生成，含本地密钥，不要外发）。
+预编译的 `qwen4ctl.exe` 已通过 GitHub Release 发布（v0.1.0），不想自己编译的可以直接下载：https://github.com/jasonyong-lab/Qwen4-Uncensored-B580/releases/tag/v0.1.0 。`qwen4ctl.exe` 是原生 Rust 应用，两种用法：双击打开桌面窗口，或在 PowerShell 里用命令行。配置文件是 exe 同目录的 `qwen4ctl.conf`（setup.ps1 生成，含本地密钥，不要外发）。
 
 ### 桌面窗口（推荐）
 
